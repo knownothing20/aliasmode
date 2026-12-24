@@ -7,6 +7,7 @@ using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows.Forms;
 
 namespace AliasMode.Workbench {
     internal static class Native {
@@ -18,6 +19,10 @@ namespace AliasMode.Workbench {
             public Rect Normal;
         }
         internal delegate bool Visitor(IntPtr hwnd, IntPtr data);
+        internal delegate void WindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time);
+        [DllImport("user32")] internal static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WindowEvent callback, uint process, uint thread, uint flags);
+        [DllImport("user32")] internal static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32")] internal static extern bool PostMessageW(IntPtr hwnd, int message, IntPtr w, IntPtr l);
         [DllImport("user32")] internal static extern bool EnumWindows(Visitor visit, IntPtr data);
         [DllImport("user32")] internal static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32")] internal static extern bool IsHungAppWindow(IntPtr hwnd);
@@ -76,6 +81,13 @@ namespace AliasMode.Workbench {
         private Native.Placement before;
         private int style, extended;
         private IntPtr host;
+        // Each browser has its own clipping parent. Chromium can show its own
+        // HWND again, but can never make an inactive parent visible.
+        private Panel viewport;
+        private IntPtr moveHook, boundsHook;
+        private Native.WindowEvent callback;
+        private bool positioning;
+        private const uint MoveStart = 0x000A, MoveEnd = 0x000B, LocationChanged = 0x800B;
         private const int StyleIndex = -16, ExIndex = -20, Child = 0x40000000;
         private const int Frame = unchecked((int)0x80CF0000); // popup, caption, resize and system buttons
         internal bool Attached { get; private set; }
@@ -131,12 +143,14 @@ namespace AliasMode.Workbench {
             return found.OrderBy(b => b.Label).ToList();
         }
 
-        internal void Attach(IntPtr parent) {
+        internal void Attach(Form parent) {
             before.Size = Marshal.SizeOf(typeof(Native.Placement));
             if (Attached || !Alive || !Native.IsWindowVisible(Window) || Native.IsHungAppWindow(Window)
                 || Native.GetParent(Window) != IntPtr.Zero || !Native.GetWindowPlacement(Window, ref before))
                 throw new InvalidOperationException("窗口已变化或未响应，请刷新后重试。");
-            host = parent;
+            viewport = new Panel { Visible = false, TabStop = false, BackColor = parent.BackColor };
+            parent.Controls.Add(viewport);
+            host = viewport.Handle;
             style = Native.GetWindowLongW(Window, StyleIndex) & ~0x31000000; // placement restores visible/min/max
             extended = Native.GetWindowLongW(Window, ExIndex);
             Attached = true;
@@ -145,20 +159,69 @@ namespace AliasMode.Workbench {
             Native.Style(Window, StyleIndex, (style & ~Frame) | Child);
             Native.Style(Window, ExIndex, extended & ~0x40000); // WS_EX_APPWINDOW
             Native.Reparent(Window, host);
+            int pid;
+            uint thread = Native.GetWindowThreadProcessId(Window, out pid);
+            if (thread == 0 || pid != Pid) throw new InvalidOperationException("浏览器已退出。");
+            // Out-of-context events are delivered on the workbench UI thread.
+            // Restrict both subscriptions to this browser's own window thread.
+            callback = OnWindowEvent;
+            moveHook = Native.SetWinEventHook(MoveStart, MoveEnd, IntPtr.Zero, callback, (uint)Pid, thread, 0);
+            boundsHook = Native.SetWinEventHook(LocationChanged, LocationChanged, IntPtr.Zero, callback, (uint)Pid, thread, 0);
+        }
+
+        private void OnWindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time) {
+            if (hwnd != Window || obj != 0 || child != 0 || !Attached || positioning) return;
+            if (kind == MoveStart && Alive && Native.GetParent(Window) == host)
+                Native.PostMessageW(Window, 0x001F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE
+            Pin();
+        }
+
+        internal void Pin() {
+            if (positioning || !Attached || viewport == null || !viewport.Visible || !Alive ||
+                Native.GetParent(Window) != host || Native.IsHungAppWindow(Window)) return;
+            Native.Rect outer, inner;
+            if (!Native.GetWindowRect(host, out outer) || !Native.GetWindowRect(Window, out inner)) return;
+            int width = outer.Right - outer.Left, height = outer.Bottom - outer.Top;
+            if (width <= 0 || height <= 0) return;
+            int current = Native.GetWindowLongW(Window, StyleIndex);
+            if ((current & 0x31000000) == 0x10000000 && inner.Left == outer.Left &&
+                inner.Top == outer.Top && inner.Right == outer.Right && inner.Bottom == outer.Bottom) return;
+            positioning = true;
+            try {
+                if ((current & 0x21000000) != 0) Native.ShowWindow(Window, 4);
+                // NOZORDER | NOACTIVATE | SHOWWINDOW. Never raise the child
+                // above sibling viewports or move focus during a correction.
+                Native.SetWindowPos(Window, IntPtr.Zero, 0, 0, width, height, 0x54);
+            } finally { positioning = false; }
         }
 
         internal void Place(System.Drawing.Rectangle bounds) {
             if (!Alive || !Attached || Native.GetParent(Window) != host) return;
-            if (bounds.IsEmpty) { Native.ShowWindow(Window, 0); return; }
-            // NOZORDER | NOACTIVATE | FRAMECHANGED | SHOWWINDOW
-            if (!Native.SetWindowPos(Window, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x74)) {
-                int error = Marshal.GetLastWin32Error();
-                if (Alive) throw new Win32Exception(error);
+            if (bounds.IsEmpty) { viewport.Hide(); return; }
+            viewport.Bounds = bounds;
+            viewport.Show();
+            Pin();
+        }
+
+        private void Unwatch() {
+            if (moveHook != IntPtr.Zero) Native.UnhookWinEvent(moveHook);
+            if (boundsHook != IntPtr.Zero) Native.UnhookWinEvent(boundsHook);
+            moveHook = boundsHook = IntPtr.Zero;
+            callback = null;
+        }
+
+        private void DropViewport() {
+            if (viewport != null) {
+                viewport.Dispose();
+                viewport = null;
             }
+            host = IntPtr.Zero;
+            Attached = false;
         }
 
         internal void Restore() {
-            if (!Attached || !Alive) { Attached = false; return; }
+            Unwatch();
+            if (!Attached || !Alive) { DropViewport(); return; }
             IntPtr parent = Native.GetParent(Window);
             if (parent != host && parent != IntPtr.Zero && parent != Native.GetDesktopWindow())
                 throw new InvalidOperationException("窗口归属已变化。");
@@ -169,7 +232,7 @@ namespace AliasMode.Workbench {
                 Native.Style(Window, ExIndex, extended);
                 if (!Native.SetWindowPos(Window, IntPtr.Zero, 0, 0, 0, 0, 0x37)
                     || !Native.SetWindowPlacement(Window, ref before)) throw new Win32Exception();
-                Attached = false;
+                DropViewport();
             } finally {
                 // Chromium can process a queued focus change during detachment.
                 // Restore a previously minimized browser without activating it.

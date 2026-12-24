@@ -113,7 +113,7 @@ namespace AliasMode.Workbench {
         protected override void OnShown(EventArgs args) {
             base.OnShown(args);
             try {
-                foreach (var b in items) b.Attach(Handle);
+                foreach (var b in items) b.Attach(this);
                 ready = true;
                 SelectLayout(0, 1);
                 if (!ready) return;
@@ -180,7 +180,7 @@ namespace AliasMode.Workbench {
                 return;
             }
             if (!ready) { items.Add(b); MakeTabs(); return; }
-            try { b.Attach(Handle); }
+            try { b.Attach(this); }
             catch {
                 b.Restore();
                 throw;
@@ -208,7 +208,11 @@ namespace AliasMode.Workbench {
 
         internal void CheckWindows() {
             var current = items[active];
-            if (items.RemoveAll(b => !b.Alive) == 0) return;
+            foreach (var item in items) {
+                if (!item.Alive) item.Restore();
+                else if (WindowState != FormWindowState.Minimized) item.Pin();
+            }
+            if (items.RemoveAll(b => !b.Attached) == 0) return;
             if (items.Count == 0) { Close(); return; }
             active = Math.Max(0, items.IndexOf(current));
             if (items.Count < 3 && mode == 4) mode = 2;

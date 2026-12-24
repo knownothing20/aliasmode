@@ -28,7 +28,7 @@ namespace AliasMode.Workbench {
                 EnumChildWindows(host, delegate(IntPtr h, IntPtr unused) {
                     int pid;
                     Native.GetWindowThreadProcessId(h, out pid);
-                    if (Native.GetParent(h) == host && engines.Any(p => p.Id == pid)) {
+                    if (Native.GetParent(Native.GetParent(h)) == host && engines.Any(p => p.Id == pid)) {
                         group.Add(pid);
                         if (Native.IsWindowVisible(h)) visible++;
                     }
@@ -56,6 +56,13 @@ namespace AliasMode.Workbench {
             Native.Rect rect;
             Require(Native.GetWindowRect(b.Window, out rect), "Cannot read bounds");
             return rect;
+        }
+        static void TryDisplace(Browser b) {
+            var expected = Bounds(b);
+            Require(Native.SetWindowPos(b.Window, IntPtr.Zero, 87, 61,
+                expected.Right - expected.Left - 70, expected.Bottom - expected.Top - 40, 0x14), "Cannot simulate drag");
+            Pump(220);
+            Require(Bounds(b).Equals(expected), "Embedded window moved or resized");
         }
         [STAThread]
         static int Main(string[] args) {
@@ -130,16 +137,32 @@ namespace AliasMode.Workbench {
                     var focus = Native.GetFocus();
                     Require(focus == windows[i].Window || Native.IsChild(windows[i].Window, focus), "Keyboard focus missed the selected profile");
                     for (int j = 0; j < 3; j++) {
-                        Require(Native.GetParent(windows[j].Window) == desk.Handle, "Parent mismatch");
+                        Require(Native.GetParent(Native.GetParent(windows[j].Window)) == desk.Handle, "Parent mismatch");
                         Require(Native.IsWindowVisible(windows[j].Window) == (i == j), "Wrong tab visible");
                     }
                 }
                 Console.WriteLine("PASS reparent and switch through 3 tabs");
+                desk.SelectLayout(0, 1);
+                Pump(180);
+                Require(windows.Select(w => Native.GetParent(w.Window)).Distinct().Count() == 3, "Shared viewport");
+                Native.ShowWindow(windows[1].Window, 4);
+                TryDisplace(windows[0]);
+                Require(!Native.IsWindowVisible(windows[1].Window), "Inactive browser exposed");
+                if (Environment.GetEnvironmentVariable("ALIASMODE_WORKBENCH_DRAG_TEST") == "1") {
+                    var expected = Bounds(windows[0]);
+                    Console.WriteLine("DRAG READY");
+                    Pump(45000);
+                    Require(Bounds(windows[0]).Equals(expected) && windows.Count(w => Native.IsWindowVisible(w.Window)) == 1,
+                        "Title drag changed single view");
+                }
+                Console.WriteLine("PASS fixed single view, hidden browser cannot surface");
                 desk.SelectLayout(0, 2);
                 Pump(180);
+                TryDisplace(windows[1]);
                 Require(Bounds(windows[0]).Right <= Bounds(windows[1]).Left && !Native.IsWindowVisible(windows[2].Window), "Split overlap");
                 desk.SelectLayout(0, 4);
                 Pump(180);
+                TryDisplace(windows[2]);
                 Require(windows.All(b => Native.IsWindowVisible(b.Window)) && Bounds(windows[0]).Bottom <= Bounds(windows[2]).Top, "Grid overlap");
                 desk.Width -= 90;
                 Pump(180);
@@ -152,7 +175,7 @@ namespace AliasMode.Workbench {
                     "Individual detach failed");
                 desk.Append(windows[1]);
                 Pump(200);
-                Require(windows[1].Attached && Native.GetParent(windows[1].Window) == desk.Handle, "Rejoin failed");
+                Require(windows[1].Attached && Native.GetParent(Native.GetParent(windows[1].Window)) == desk.Handle, "Rejoin failed");
                 Console.WriteLine("PASS individual detach and rejoin");
                 desk.Close();
                 Pump(300);
