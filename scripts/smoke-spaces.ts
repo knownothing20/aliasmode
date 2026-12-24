@@ -70,12 +70,14 @@ const dashboard = serveDashboard({ port:0, hostname:"127.0.0.1", paths:statePath
   appConfig:{read:()=>({mode:"local"})} as any,
   launcher:{certifiedActive:async (id:string)=>endpoints.has(id),
     start:async (id:string,_urls:string[],opts:any)=>{assert.equal(opts.headless,true);return launch(id);},
-    stop:async (id:string)=>{
+    stop:async (id:string,fence?:{debugPort:number;startedAt:number})=>{
+      assert.deepEqual(fence,{debugPort:Number(new URL(endpoints.get(id)!).port),startedAt:1});
       if (id === "two" && denyStopOnce) { denyStopOnce=false; return false; }
       return close(id);
     }} as any,
   store:{listAgentTemporary:()=>[],listProfiles:()=>profiles,getProfile:(id:string)=>profiles.find(p=>p.id===id),
-    getLaunch:(id:string)=>endpoints.has(id)?{ws:endpoints.get(id),headless:true}:null} as any,
+    getLaunch:(id:string)=>endpoints.has(id)?{ws:endpoints.get(id),headless:true,
+      debugPort:Number(new URL(endpoints.get(id)!).port),startedAt:1}:null} as any,
   health:{version:ALIASMODE_VERSION,instance:generation} as any,agentNonce:nonce,log:()=>{},
 });
 const descriptor = join(root,"test-runtime.json");
@@ -209,11 +211,13 @@ try {
   assert.equal(result.stable,true);
   assert.equal(result.text,"reply 1 本地样例");
   assert.equal(result.after,fresh.versions.reply);
+  await assert.rejects(call("click",{id,ref:send.ref,waitFor:"reply"}));
+  assert.equal((await call("inspect",{id})).task.lastClick,"executed");
   await call("stop",{id});
   const preserved=(await original.send("Target.getTargets")).targetInfos.filter((t:any)=>t.type==="page");
   assert.deepEqual(preserved.map((t:any)=>t.targetId),before.map((t:any)=>t.targetId));
   assert.equal((await original.send("Runtime.evaluate",{expression:"document.querySelectorAll('model-response').length"},sessionId)).result.value,2);
-  console.log("PASS original tab binding, stale URL rejection, old and streaming reply guards, one click, detach");
+  console.log("PASS original tab binding, stale URL rejection, delayed completion, old click ref rejected, detach");
   original.close();
   console.log("PASS original tab preserved and only owned headless process closed");
 } finally {

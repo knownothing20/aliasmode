@@ -18,6 +18,7 @@ import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
 import {
   BrowserLaunchError,
   type BrowserOpenOptions,
+  type LaunchGeneration,
   type Launcher,
 } from "./launcher.ts";
 import type { LifecycleAdmissionController } from "./lifecycle-admission.ts";
@@ -188,7 +189,7 @@ export function validAgentAuthorization(header: string | null, nonce: string): b
 
 export class AgentControlSession {
   private readonly openedByConnection = new Set<string>();
-  private readonly openedEndpoints = new Map<string, string>();
+  private readonly openedEndpoints = new Map<string, { ws: string; generation?: LaunchGeneration }>();
   private readonly attachedExisting = new Set<string>();
   private closed = false;
   private queue: Promise<unknown> = Promise.resolve();
@@ -231,6 +232,20 @@ export class AgentControlSession {
       }
     });
     return this.cleanup;
+  }
+
+  // Local Spaces only. Do not expose launch metadata or cleanup retries on the wire.
+  ownedGeneration(profileId: string): LaunchGeneration | undefined {
+    const generation = this.openedEndpoints.get(profileId)?.generation;
+    return generation && { ...generation };
+  }
+
+  async retryOwnedClose(profileId: string): Promise<void> {
+    if (!this.cleanup) throw agentError("invalid_request", "Disconnect before retrying cleanup");
+    await this.cleanup;
+    if (!this.ownedGeneration(profileId) || !this.openedByConnection.has(profileId))
+      throw agentError("not_owned", "No pending local browser cleanup");
+    await this.closeProfile(profileId);
   }
 
   private async dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -660,9 +675,12 @@ export class AgentControlSession {
         }
         const result = await this.deps.launcher.start(profileId, startupUrls, options);
         const launch = this.deps.store.getLaunch(profileId);
+        if (!result.reattached && (!launch || launch.ws !== result.ws))
+          throw agentError("browser_changed", "Local browser changed during startup");
         return {
           ws: result.ws,
           port: result.port,
+          generation: launch && { debugPort: launch.debugPort, startedAt: launch.startedAt },
           // A browser that was running before this call (a busy one can fail the check above) is the
           // user's, unless this connection opened it; this connection must not close the user's.
           alreadyOpen: !!result.reattached && !this.openedByConnection.has(profileId),
@@ -675,7 +693,7 @@ export class AgentControlSession {
     if (opened.alreadyOpen) this.attachedExisting.add(profileId);
     else {
       this.openedByConnection.add(profileId);
-      this.openedEndpoints.set(profileId, opened.ws);
+      this.openedEndpoints.set(profileId, { ws: opened.ws, generation: opened.generation ?? undefined });
     }
     if (this.closed && !opened.alreadyOpen) await this.closeProfile(profileId);
     const launch = this.deps.store.getLaunch(profileId) as (ReturnType<ProfileStore["getLaunch"]> & FirefoxLaunch) | null;
@@ -727,8 +745,14 @@ export class AgentControlSession {
     return await this.deps.admission.run(
       { kind: "stop", profileIds: [profileId] },
       async () => {
-        const expected = expectedEndpoint ?? this.openedEndpoints.get(profileId);
-        if (expected && this.deps.store.getLaunch(profileId)?.ws !== expected) {
+        const owned = this.openedEndpoints.get(profileId);
+        const expected = owned?.ws ?? expectedEndpoint;
+        const generation = owned?.generation;
+        const current = expected ? this.deps.store.getLaunch(profileId) : null;
+        if (expectedEndpoint && owned && expectedEndpoint !== owned.ws)
+          throw agentError("browser_changed", "Requested browser does not match the owned instance");
+        if (expected && (current?.ws !== expected || (generation &&
+            (current.debugPort !== generation.debugPort || current.startedAt !== generation.startedAt)))) {
           this.openedByConnection.delete(profileId);
           this.openedEndpoints.delete(profileId);
           throw agentError("browser_changed", "The browser instance changed; the current browser was left open");
@@ -742,7 +766,8 @@ export class AgentControlSession {
         } else if (this.deps.remote) {
           closed = await this.deps.remote.close(profileId);
         } else {
-          closed = await this.deps.launcher.stop(profileId);
+          const fence = generation ?? (current && { debugPort: current.debugPort, startedAt: current.startedAt });
+          closed = await this.deps.launcher.stop(profileId, fence ?? undefined);
         }
         if (!closed) throw agentError("close_unconfirmed", `browser teardown is unconfirmed: ${profileId}`);
 
@@ -802,7 +827,11 @@ export class AgentControlSession {
       }
       // The browser opened again has a new endpoint; a connection that owned the old one owns it.
       const launch = result.reopened ? this.deps.store.getLaunch(profileId) : null;
-      if (launch && this.openedEndpoints.has(profileId)) this.openedEndpoints.set(profileId, launch.ws);
+      if (launch && this.openedEndpoints.has(profileId)) this.openedEndpoints.set(profileId, {
+        ws: launch.ws,
+        generation: this.deps.cloudBrowser || this.deps.remote ? undefined :
+          { debugPort: launch.debugPort, startedAt: launch.startedAt },
+      });
       if (!launch) {
         this.openedByConnection.delete(profileId);
         this.openedEndpoints.delete(profileId);

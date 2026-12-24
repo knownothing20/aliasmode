@@ -79,7 +79,7 @@ test("CDP close requires disappearance and retries never close a repurposed page
     websocket:{message(socket,data){
       const {id,method}=JSON.parse(String(data));
       const responses:Record<string,unknown>={
-        "Target.getTargets":{targetInfos:[original,target]},
+      "Target.getTargets":{targetInfos:closeCalls>=2?[original]:[original,target]},
         "Target.createTarget":{targetId:target.targetId},
         "Target.attachToTarget":{sessionId:"session"},
         "Page.getFrameTree":{frameTree:{frame:{id:"frame",url}}},
@@ -105,6 +105,9 @@ test("CDP close requires disappearance and retries never close a repurposed page
     target.url="https://other.test/";
     expect(await page.dispose(false,ws)).toBe("changed");
     expect(closeCalls).toBe(1);
+    target.url=url;
+    expect(await page.dispose(false,ws)).toBe("closed");
+    expect(closeCalls).toBe(2);
   } finally {await server.stop(true);}
 });
 
@@ -138,24 +141,35 @@ test("lost click response pauses automation and never retries on resume",async()
   expect(log.filter(e=>e==="click 0")).toHaveLength(1);
 });
 
-for (const swap of [false,true]) {
+for (const swap of ["none","endpoint","same-endpoint","before-first-close"]) {
   test("headless cleanup retry rechecks ownership in the lifecycle queue, swap="+swap,async()=>{
     const ws="ws://127.0.0.1:12345/devtools/browser/mock";
-    let current="", attempts=0, locks=0;
+    let current="", attempts=0, locks=0, startedAt=1;
+    const fences:unknown[]=[];
     const launch=gate();
     const spaces=desktopSpaces({
       store:{
         listAgentTemporary:()=>[],
         listProfiles:()=>[{id:"mock",name:"Mock",chromiumRuntime:"aliasmode"}],
-        getLaunch:()=>current?{ws:current,headless:true}:null,
+        getLaunch:()=>current?{ws:current,headless:true,debugPort:12345,startedAt}:null,
       },
       launcher:{
         certifiedActive:async()=>!!current,
         start:async()=>{await launch.wait; current=ws; return {ws,port:12345};},
-        stop:async()=>{if (++attempts===1) return false; current=""; return true;},
+        stop:async(_id:string,fence:unknown)=>{
+          fences.push(fence);
+          if (++attempts===1) return false;
+          current="";
+          return true;
+        },
       },
       admission:{run:async({kind}:{kind:string},fn:()=>Promise<unknown>)=>{
-        if(kind==="stop" && ++locks===2 && swap) current=ws+"-new";
+        if(kind==="stop") {
+          locks++;
+          if(locks===1 && swap==="before-first-close") startedAt++;
+          if(locks===2 && swap==="endpoint") current=ws+"-new";
+          if(locks===2 && swap==="same-endpoint") startedAt++;
+        }
         return fn();
       }},
     } as any,".");
@@ -164,11 +178,17 @@ for (const swap of [false,true]) {
     const task={id:spaces.list()[0]!.id};
     const stopping=spaces.request("stop",task);
     launch.open();
+    if(swap==="before-first-close"){
+      expect(await stopping).toMatchObject({disposition:"changed"});
+      expect(attempts).toBe(0);
+      return;
+    }
     await expect(stopping).rejects.toThrow("未确认无界面浏览器");
     expect(spaces.list()[0]?.cleanupPending).toBe(true);
-    expect(await spaces.request("stop",task)).toMatchObject({disposition:swap?"changed":"closed"});
-    expect(attempts).toBe(swap?1:2);
-    expect(current).toBe(swap?ws+"-new":"");
+    expect(await spaces.request("stop",task)).toMatchObject({disposition:swap==="none"?"closed":"changed"});
+    expect(attempts).toBe(swap==="none"?2:1);
+    expect(current).toBe(swap==="none"?"":swap==="endpoint"?ws+"-new":ws);
+    expect(fences).toEqual(Array(attempts).fill({debugPort:12345,startedAt:1}));
   });
 }
 

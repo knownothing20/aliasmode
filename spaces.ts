@@ -3,6 +3,7 @@ import { BackgroundPage, BeforeClickError, SpaceError, spaceUrl, listTabs, type 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { LaunchGeneration } from "./launcher.ts";
 
 export type SpacePreset = { id: string; profileIds: string[]; url: string; interval: number };
 
@@ -14,12 +15,12 @@ export type SpaceView = {
   status: "starting" | "ready" | "working" | "paused" | "stopping" | "failed";
   interval: number; updatedAt: number; title?: string; error?: string;
 };
-type Lease = { ws: string; headless: boolean; owned?: boolean; release(): Promise<void | "changed"> };
+type Lease = { ws: string; headless: boolean; owned?: boolean; generation?: LaunchGeneration; release(): Promise<void | "changed"> };
 type Options = {
   presetsPath?: string;
   profiles(): { id: string; name: string; running: boolean }[];
   acquire(id: string, allowLaunch: boolean): Promise<Lease>;
-  current(id: string, ws: string): boolean;
+  current(id: string, ws: string, generation?: LaunchGeneration): boolean;
   tabs?: typeof listTabs;
   attach?: (ws: string, tabId: string) => Promise<{page:SpacePage; origin:string}>;
   page?: typeof BackgroundPage.create | ((ws: string, headless: boolean, origin: string) => Promise<SpacePage>);
@@ -31,6 +32,11 @@ type Task = {
 };
 
 export function desktopSpaces(deps: AgentControlDeps, root: string) {
+  const sameLaunch = (id: string, ws: string, generation?: LaunchGeneration) => {
+    const current = deps.store.getLaunch(id);
+    return !!generation && current?.ws === ws && current.debugPort === generation.debugPort &&
+      current.startedAt === generation.startedAt;
+  };
   return new Spaces({
     presetsPath: join(root, "space-presets.json"),
     profiles: () => {
@@ -38,7 +44,7 @@ export function desktopSpaces(deps: AgentControlDeps, root: string) {
       return deps.store.listProfiles().filter(p => !temporary.has(p.id) && p.engine !== "firefox" && p.chromiumRuntime === "aliasmode")
         .map(p => ({ id: p.id, name: p.name, running: !!deps.store.getLaunch(p.id) }));
     },
-    current: (id, ws) => deps.store.getLaunch(id)?.ws === ws,
+    current: sameLaunch,
     async acquire(profileId, allowLaunch) {
       if (deps.remote || deps.cloudBrowser || deps.scripts?.runner.usesProfile(profileId))
         throw new SpaceError("仅支持空闲的本地环境");
@@ -55,23 +61,26 @@ export function desktopSpaces(deps: AgentControlDeps, root: string) {
         if (!info.ws || !/^ws:\/\/(127\.0\.0\.1|localhost):\d+\//.test(info.ws))
           throw new SpaceError("请先打开环境，或允许无界面启动");
         const ws = info.ws;
+        const launch = deps.store.getLaunch(profileId);
+        const generation = info.ownedByConnection ? session.ownedGeneration(profileId) :
+          launch ? { debugPort: launch.debugPort, startedAt: launch.startedAt } : undefined;
+        if (!sameLaunch(profileId,ws,generation)) throw new SpaceError("环境已重启，请重新选择");
         let disconnected = false;
-        return { ws, headless: !!info.headless, owned:!!info.ownedByConnection, async release() {
+        return { ws, generation, headless: !!info.headless, owned:!!info.ownedByConnection, async release() {
           if (!disconnected) {
             disconnected = true;
             await session.disconnect();
-          } else if (info.ownedByConnection && deps.store.getLaunch(profileId)?.ws === ws) {
-            // disconnect() is memoized. Explicit retries must go through the
-            // lifecycle queue, which rechecks the endpoint inside the lock.
-            const retry = new AgentControlSession(deps);
-            try {
-              await retry.enqueue(JSON.stringify({ protocol:AGENT_CONTROL_PROTOCOL, id:1, method:"browser.close",
-                params:{ profileId, expectedEndpoint:ws } }));
-            } finally { await retry.disconnect(); }
+          } else if (info.ownedByConnection && sameLaunch(profileId,ws,generation)) {
+            // Retain the original ownership proof even if an endpoint is reused.
+            try { await session.retryOwnedClose(profileId); }
+            catch {
+              if (sameLaunch(profileId,ws,generation))
+                throw new SpaceError("清理未成功，请检查原环境后再试");
+            }
           }
           if (info.ownedByConnection) {
             const current = deps.store.getLaunch(profileId);
-            if (current?.ws === ws)
+            if (sameLaunch(profileId,ws,generation))
               throw new SpaceError("任务已停止，未确认无界面浏览器已退出，请检查环境状态");
             if (current) return "changed" as const;
           }
@@ -207,7 +216,7 @@ export class Spaces {
   }
 
   private check(task: Task) {
-    if (!task.lease || !this.options.current(task.view.profileId, task.lease.ws))
+    if (!task.lease || !this.options.current(task.view.profileId, task.lease.ws, task.lease.generation))
       throw new SpaceError("环境已关闭或重启，请停止旧任务");
   }
 
@@ -270,7 +279,7 @@ export class Spaces {
       }
       try {
         if (task.page) {
-          const changed = !task.lease || !this.options.current(v.profileId,task.lease.ws);
+          const changed = !task.lease || !this.options.current(v.profileId,task.lease.ws,task.lease.generation);
           const detach = keep || !!v.existingTab || changed || !!task.lease?.owned;
           const disposition = await task.page.dispose(detach, v.cleanupPending && !detach ? task.lease?.ws : undefined);
           task.disposition = changed ? "changed" : disposition || (detach ? "detached" : "closed");
@@ -353,7 +362,7 @@ export class Spaces {
       const lease = await this.options.acquire(p.id,false);
       try {
         const tabs = await (this.options.tabs ?? listTabs)(lease.ws);
-        if (!this.options.current(p.id,lease.ws)) throw new SpaceError("环境已重启，请重新选择");
+        if (!this.options.current(p.id,lease.ws,lease.generation)) throw new SpaceError("环境已重启，请重新选择");
         return { profileId:p.id,tabs };
       } finally { await lease.release(); }
     }
