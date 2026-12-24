@@ -1,6 +1,24 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    // Fork addition: package the Windows-only profile workbench beside the sidecar.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=windows/workbench");
+        println!("cargo:rerun-if-changed=../aliasmode-chromium.ts");
+        let status = std::process::Command::new("pwsh.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                "windows/workbench/build.ps1",
+                "-Bundle",
+                "-Triple",
+            ])
+            .arg(env::var("TARGET").expect("target triple"))
+            .status()
+            .expect("PowerShell 7 is required to compile the Windows workbench");
+        assert!(status.success(), "Windows workbench build failed");
+    }
     tauri_build::build();
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));

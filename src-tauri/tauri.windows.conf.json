@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/aliasmode-sidecar", "binaries/aliasmode-workbench"]
+  }
+}

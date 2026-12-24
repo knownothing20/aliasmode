@@ -465,6 +465,37 @@ fn tile_places(count: i32, area_width: i32, area_height: i32) -> Vec<(i32, i32, 
         .collect()
 }
 
+// Fork addition: only the local dashboard can launch the fixed, bundled workbench.
+#[tauri::command]
+fn open_workbench(
+    window: tauri::WebviewWindow,
+    origin: tauri::State<'_, CredentialOrigin>,
+    profiles: Vec<String>,
+) -> Result<(), String> {
+    credentials::authorize(&window, &origin)?;
+    if !cfg!(windows)
+        || !(1..=4).contains(&profiles.len())
+        || profiles.iter().any(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || !id.as_bytes()[0].is_ascii_alphanumeric()
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        })
+    {
+        return Err("Select 1–4 local AliasMode Chromium profiles on Windows".into());
+    }
+    let host = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("aliasmode-workbench.exe");
+    std::process::Command::new(host)
+        .args(profiles)
+        .spawn()
+        .map_err(|e| format!("Cannot open workbench: {e}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn pick_storage_directory(
     app: tauri::AppHandle,
@@ -764,6 +795,7 @@ pub fn run() {
             credential_delete,
             raise_window,
             tile_windows,
+            open_workbench,
             pick_storage_directory,
             runtime_descriptor::agent_runtime_ready,
             runtime_descriptor::script_capability,

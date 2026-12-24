@@ -1,4 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
+import { workbenchSelection } from "./workbench.ts";
 // Bun 1.2.21 bundles a named `Fragment` import next to `<>` into an undefined `FragmentN` (blank page in
 // the installed app), so the keyed fragment uses another name.
 import { type CSSProperties, Fragment as KeyedFragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -3197,6 +3198,9 @@ function App() {
   // Close only makes sense when at least one selected browser is open.
   const selectedRunning = profiles.some((profile) => profile.running && selected.has(profile.id));
   const selectedOpen = profiles.filter((profile) => profile.running && selected.has(profile.id));
+  // Windows workbench in this fork only accepts the local, pinned Chromium engine.
+  const workbenchIds = workbenchSelection(selected, selectedOpen,
+    appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke());
   const syncMissed = sync?.followers.filter((item) => item.missed > 0) ?? [];
   const nameOf = (id: string) => profiles.find((profile) => profile.id === id)?.name || id;
   const editableDefaultGroups = groupExtensionDefaults.filter((item) => item.permission === "edit");
@@ -5179,6 +5183,12 @@ function App() {
           <button className="btn solid-danger tip" data-tip={t("Close selected browsers")} onClick={closeSelected}>
             <Icon name="power" className="sm" />{t("Close")}
           </button>
+          )}
+          {workbenchIds && (
+          <button type="button" className="btn" onClick={() => {
+            void desktopInvoke()?.("open_workbench", { profiles: workbenchIds })
+              .catch((error) => setActionErr(String(error)));
+          }}>{t("Group in workbench")}</button>
           )}
           {selectedOpen.length > 1 && (
           <button type="button" className="btn tip" data-tip={t("Do something in one profile, and the others repeat it")} onClick={() => setSyncOpen(true)}>

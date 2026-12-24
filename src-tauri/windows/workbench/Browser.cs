@@ -1,0 +1,178 @@
+// Windows workbench addition to the AliasMode fork. Apache-2.0.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace AliasMode.Workbench {
+    internal static class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Rect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Placement {
+            public int Size, Flags, Show, MinX, MinY, MaxX, MaxY;
+            public Rect Normal;
+        }
+        internal delegate bool Visitor(IntPtr hwnd, IntPtr data);
+        [DllImport("user32")] internal static extern bool EnumWindows(Visitor visit, IntPtr data);
+        [DllImport("user32")] internal static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32")] internal static extern bool IsHungAppWindow(IntPtr hwnd);
+        [DllImport("user32")] internal static extern IntPtr GetWindow(IntPtr hwnd, int cmd);
+        [DllImport("user32")] internal static extern IntPtr GetParent(IntPtr hwnd);
+        [DllImport("user32")] internal static extern IntPtr GetDesktopWindow();
+        [DllImport("user32")] internal static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+        [DllImport("user32", CharSet=CharSet.Unicode)] internal static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
+        [DllImport("user32", SetLastError=true)] internal static extern bool GetWindowPlacement(IntPtr hwnd, ref Placement placement);
+        [DllImport("user32", SetLastError=true)] internal static extern bool SetWindowPlacement(IntPtr hwnd, ref Placement placement);
+        [DllImport("user32", SetLastError=true)] internal static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+        [DllImport("user32", SetLastError=true)] internal static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+        [DllImport("user32")] internal static extern bool ShowWindow(IntPtr hwnd, int cmd);
+        [DllImport("user32")] internal static extern int GetWindowLongW(IntPtr hwnd, int index);
+        [DllImport("user32", SetLastError=true)] static extern int SetWindowLongW(IntPtr hwnd, int index, int value);
+        [DllImport("user32", SetLastError=true)] static extern IntPtr SetParent(IntPtr hwnd, IntPtr parent);
+        [DllImport("kernel32")] static extern void SetLastError(int error);
+        [DllImport("user32")] internal static extern IntPtr SetFocus(IntPtr hwnd);
+        [DllImport("user32")] internal static extern IntPtr GetFocus();
+        [DllImport("user32")] internal static extern bool IsChild(IntPtr parent, IntPtr child);
+        [DllImport("shell32", CharSet=CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string command, out int count);
+        [DllImport("kernel32")] static extern IntPtr LocalFree(IntPtr mem);
+
+        internal static void Reparent(IntPtr hwnd, IntPtr parent) {
+            SetLastError(0);
+            IntPtr previous = SetParent(hwnd, parent);
+            int error = Marshal.GetLastWin32Error();
+            if (previous == IntPtr.Zero && error != 0) throw new Win32Exception(error);
+            // Until WS_CHILD is cleared the desktop itself may be returned as parent.
+            IntPtr actual = GetParent(hwnd);
+            if (actual != parent && !(parent == IntPtr.Zero && actual == GetDesktopWindow()))
+                throw new InvalidOperationException("窗口未能切换到目标容器。");
+        }
+
+        internal static void Style(IntPtr hwnd, int index, int value) {
+            SetLastError(0);
+            if (SetWindowLongW(hwnd, index, value) == 0 && Marshal.GetLastWin32Error() != 0)
+                throw new Win32Exception();
+        }
+
+        internal static string[] Arguments(string command) {
+            int count;
+            IntPtr argv = CommandLineToArgvW(command, out count);
+            if (argv == IntPtr.Zero) return new string[0];
+            try {
+                return Enumerable.Range(0, count).Select(i =>
+                    Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size))).ToArray();
+            } finally { LocalFree(argv); }
+        }
+    }
+
+    internal sealed class Browser {
+        internal readonly IntPtr Window;
+        internal readonly int Pid;
+        internal readonly string Id, Label;
+        private Native.Placement before;
+        private int style, extended;
+        private IntPtr host;
+        private const int StyleIndex = -16, ExIndex = -20, Child = 0x40000000;
+        private const int Frame = unchecked((int)0x80CF0000); // popup, caption, resize and system buttons
+        internal bool Attached { get; private set; }
+        internal bool Alive {
+            get {
+                int pid;
+                return Native.GetWindowThreadProcessId(Window, out pid) != 0 && pid == Pid;
+            }
+        }
+        public override string ToString() { return Label + "   ·   " + Id; }
+        private Browser(IntPtr window, int pid, string id, string label) {
+            Window = window; Pid = pid; Id = id; Label = label;
+        }
+
+        // Read only the running engine's flags. Never open profile databases or CDP.
+        internal static List<Browser> Find(string runtime, string profiles) {
+            var found = new List<Browser>();
+            string exactPath = runtime.Replace("\\", "\\\\").Replace("'", "\\'");
+            using (var query = new ManagementObjectSearcher(
+                "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='chrome.exe' AND ExecutablePath='"
+                + exactPath + "'"))
+            using (var results = query.Get()) {
+                foreach (ManagementObject item in results) using (item) {
+                    if (!String.Equals(item["ExecutablePath"] as string, runtime, StringComparison.OrdinalIgnoreCase)) continue;
+                    string command = item["CommandLine"] as string;
+                    if (String.IsNullOrEmpty(command)) continue;
+                    string[] args = Native.Arguments(command);
+                    if (args.Any(a => a.StartsWith("--type=", StringComparison.Ordinal))) continue;
+                    const string data = "--user-data-dir=", label = "--aliasmode-window-label=";
+                    string dir = args.FirstOrDefault(a => a.StartsWith(data, StringComparison.Ordinal));
+                    if (dir == null) continue;
+                    dir = Path.GetFullPath(dir.Substring(data.Length));
+                    if (!String.Equals(Path.GetDirectoryName(dir), profiles, StringComparison.OrdinalIgnoreCase)) continue;
+                    string id = Path.GetFileName(dir);
+                    string name = args.FirstOrDefault(a => a.StartsWith(label, StringComparison.Ordinal));
+                    name = name == null ? id : name.Substring(label.Length).TrimEnd(' ', '—');
+                    int pid = Convert.ToInt32(item["ProcessId"]);
+                    var windows = new List<IntPtr>();
+                    Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
+                        int owner;
+                        Native.GetWindowThreadProcessId(h, out owner);
+                        if (owner == pid && Native.IsWindowVisible(h) && Native.GetWindow(h, 4) == IntPtr.Zero) {
+                            var type = new StringBuilder(128);
+                            Native.GetClassName(h, type, type.Capacity);
+                            if (type.ToString() == "Chrome_WidgetWin_1") windows.Add(h);
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                    // Avoid choosing a popup or a second window for the same profile.
+                    if (windows.Count == 1) found.Add(new Browser(windows[0], pid, id, name));
+                }
+            }
+            return found.OrderBy(b => b.Label).ToList();
+        }
+
+        internal void Attach(IntPtr parent) {
+            before.Size = Marshal.SizeOf(typeof(Native.Placement));
+            if (Attached || !Alive || !Native.IsWindowVisible(Window) || Native.IsHungAppWindow(Window)
+                || Native.GetParent(Window) != IntPtr.Zero || !Native.GetWindowPlacement(Window, ref before))
+                throw new InvalidOperationException("窗口已变化或未响应，请刷新后重试。");
+            host = parent;
+            style = Native.GetWindowLongW(Window, StyleIndex) & ~0x31000000; // placement restores visible/min/max
+            extended = Native.GetWindowLongW(Window, ExIndex);
+            Attached = true;
+            if (before.Show != 1) Native.ShowWindow(Window, 9);
+            Native.ShowWindow(Window, 0);
+            Native.Style(Window, StyleIndex, (style & ~Frame) | Child);
+            Native.Style(Window, ExIndex, extended & ~0x40000); // WS_EX_APPWINDOW
+            Native.Reparent(Window, host);
+        }
+
+        internal void Place(System.Drawing.Rectangle bounds) {
+            if (!Alive || !Attached || Native.GetParent(Window) != host) return;
+            if (bounds.IsEmpty) { Native.ShowWindow(Window, 0); return; }
+            // NOZORDER | NOACTIVATE | FRAMECHANGED | SHOWWINDOW
+            if (!Native.SetWindowPos(Window, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x74)) {
+                int error = Marshal.GetLastWin32Error();
+                if (Alive) throw new Win32Exception(error);
+            }
+        }
+
+        internal void Restore() {
+            if (!Attached || !Alive) { Attached = false; return; }
+            IntPtr parent = Native.GetParent(Window);
+            if (parent != host && parent != IntPtr.Zero && parent != Native.GetDesktopWindow())
+                throw new InvalidOperationException("窗口归属已变化。");
+            Native.ShowWindow(Window, 0);
+            try {
+                if (parent == host) Native.Reparent(Window, IntPtr.Zero);
+                Native.Style(Window, StyleIndex, style);
+                Native.Style(Window, ExIndex, extended);
+                if (!Native.SetWindowPos(Window, IntPtr.Zero, 0, 0, 0, 0, 0x37)
+                    || !Native.SetWindowPlacement(Window, ref before)) throw new Win32Exception();
+                Attached = false;
+            } finally {
+                if (!Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 4);
+            }
+        }
+    }
+}

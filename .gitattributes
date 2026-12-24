@@ -1,0 +1,5 @@
+# Bun patches and upstream multi-line source assertions require LF on Windows.
+patches/*.patch text eol=lf
+web/app.tsx text eol=lf
+web/services.tsx text eol=lf
+src-tauri/Cargo.toml text eol=lf
