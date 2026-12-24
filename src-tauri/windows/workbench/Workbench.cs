@@ -97,6 +97,8 @@ namespace AliasMode.Workbench {
             MakeTabs();
             watch.Tick += delegate { CheckWindows(); };
             Resize += delegate { if (ready) ArrangeSafely(); };
+            LocationChanged += delegate { if (ready) SyncPanes(); };
+            VisibleChanged += delegate { if (ready) SyncPanes(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e) {
                 ready = false;
                 watch.Stop();
@@ -150,12 +152,21 @@ namespace AliasMode.Workbench {
             }
         }
 
-        internal void FocusPane(Browser browser) {
+        private void SyncPanes() {
+            foreach (var b in items) b.Pin();
+        }
+
+        internal void RememberPane(Browser browser) {
+            if (ready && items.Contains(browser) && browser.CanReceiveInput) inputPane = browser;
+        }
+
+        private void FocusPane(Browser browser) {
             if (!ready || releasing || WindowState == FormWindowState.Minimized ||
                 !items.Contains(browser) || !browser.CanReceiveInput) return;
             inputPane = browser;
-            if (Native.GetActiveWindow() == Handle && !browser.HasInputFocus &&
-                !Native.IsHungAppWindow(browser.Window)) Native.SetFocus(browser.Window);
+            IntPtr current = Native.GetActiveWindow();
+            if (current != browser.Window && (current == Handle || items.Any(b => b.Window == current)) &&
+                !Native.IsHungAppWindow(browser.Window)) Native.SetActiveWindow(browser.Window);
         }
 
         protected override void OnActivated(EventArgs args) {
@@ -165,8 +176,7 @@ namespace AliasMode.Workbench {
             // Never activate a background window or refocus a hidden pane.
             BeginInvoke((Action)delegate {
                 if (!ready || releasing || items.Count == 0 || Native.GetActiveWindow() != Handle) return;
-                var target = items.FirstOrDefault(b => b.CanReceiveInput && b.HasInputFocus);
-                if (target == null) target = inputPane != null && inputPane.CanReceiveInput ? inputPane : items[active];
+                var target = inputPane != null && inputPane.CanReceiveInput ? inputPane : items[active];
                 FocusPane(target);
             });
         }
@@ -287,7 +297,8 @@ namespace AliasMode.Workbench {
         }
 
         private void Arrange() {
-            if (!ready || WindowState == FormWindowState.Minimized) return;
+            if (!ready) return;
+            if (WindowState == FormWindowState.Minimized) { SyncPanes(); return; }
             float scale;
             using (var g = CreateGraphics()) scale = g.DpiX / 96f;
             scale = Math.Min(scale, ClientSize.Width / 730f);

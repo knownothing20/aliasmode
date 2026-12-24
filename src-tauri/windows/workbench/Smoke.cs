@@ -11,9 +11,7 @@ using System.Windows.Forms;
 
 namespace AliasMode.Workbench {
     internal static class Smoke {
-        [DllImport("user32")] static extern bool EnumChildWindows(IntPtr hwnd, Native.Visitor visit, IntPtr data);
         [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
-        [DllImport("user32")] static extern IntPtr SendMessageW(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("kernel32")] static extern uint GetCurrentThreadId();
         [DllImport("kernel32", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(
             Microsoft.Win32.SafeHandles.SafeProcessHandle process, uint flags, System.Text.StringBuilder path, ref int length);
@@ -39,8 +37,9 @@ namespace AliasMode.Workbench {
             // desktop's clipboard. Only report results from these disposable tabs.
             string html = "<meta charset=utf-8><style>body{margin:0}textarea{width:100%;height:100%}</style><textarea id=t autofocus></textarea>" +
                 "<script>let keys='',buffer='';function report(){document.title='probe-'+Number(document.hasFocus())+'-'+Number(document.activeElement===t)+'-'+t.value+'-'+keys+'-'+t.value.split('b').length+'end'}" +
-                "onkeydown=e=>{if(e.ctrlKey){e.preventDefault();keys+=e.keyCode;if(e.keyCode===67)buffer=t.value;if(e.keyCode===86)t.value+=buffer}report()};" +
-                "onfocus=onblur=t.oninput=report;setInterval(report,80);report()</script>";
+                "onkeydown=e=>{if(e.ctrlKey&&[67,86].includes(e.keyCode)){e.preventDefault();keys+=e.keyCode;if(e.keyCode===67)buffer=t.value;if(e.keyCode===86)t.value+=buffer}report()};" +
+                "const update=report;report=()=>{update();if(t.value&&t.selectionEnd-t.selectionStart===t.value.length)document.title+='-selected'};" +
+                "onfocus=onblur=t.oninput=t.onselect=report;setInterval(report,80);report()</script>";
             return "data:text/html;base64," + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(html));
         }
         static string ReadTitle(IntPtr h) {
@@ -86,21 +85,80 @@ namespace AliasMode.Workbench {
             Console.WriteLine("PASS {0} typed Latin + Unicode, page-local Ctrl+C and Ctrl+V", browser.Id);
         }
         static void ClickInput(Browser browser) {
-            // A posted mouse message on an isolated desktop bypasses the
-            // system-generated WM_PARENTNOTIFY that precedes a real press.
             var h = browser.Window;
             var xy = new IntPtr(350*65536+311);
-            SendMessageW(Native.GetParent(h),0x210,new IntPtr(0x201),xy);
-            Pump(40);
+            // A posted mouse event does not activate a top-level window.
+            // Use native activation for the simulated click into a second pane.
+            Require(browser.CanReceiveInput, "Test attempted input in a hidden pane");
+            if (Native.GetActiveWindow() != h) Native.SetActiveWindow(h);
             Native.PostMessageW(h,0x201,new IntPtr(1),xy);
             Native.PostMessageW(h,0x202,IntPtr.Zero,xy);
             Pump(200);
         }
         static void ProbeReturn(Browser browser, int count = 1) {
             Require(browser.HasInputFocus, String.Format("Wrong target for {0}, focused={1} want={2} active={3} desk={4}",
-                browser.Id, Native.GetFocus(), browser.Window, Native.GetActiveWindow(), Native.GetParent(Native.GetParent(browser.Window))));
+                browser.Id, Native.GetFocus(), browser.Window, Native.GetActiveWindow(), Native.GetWindow(browser.Window,4)));
             Key(Native.GetFocus(),66,0x30);
             WaitForTitle(browser.Window,"-" + (count+1) + "end");
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ThreadInfo {
+            internal int size, flags;
+            internal IntPtr active, focus, capture, menu, move, caret;
+            internal Native.Rect rect;
+        }
+        [DllImport("user32")] static extern bool GetGUIThreadInfo(uint id, ref ThreadInfo info);
+        static IntPtr InputTarget(IntPtr h) {
+            int pid;
+            uint thread = Native.GetWindowThreadProcessId(h,out pid);
+            var info = new ThreadInfo { size = Marshal.SizeOf(typeof(ThreadInfo)) };
+            Require(thread != 0 && Native.IsWindowVisible(h) && GetGUIThreadInfo(thread,ref info) && info.active == h &&
+                (info.focus == h || Native.IsChild(h,info.focus)), "Chrome is not the OS active input target");
+            return info.focus;
+        }
+        static void CheckManagedActivation(Process app, Process engine) {
+            if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) return;
+            Pump(400);
+            IntPtr h = IntPtr.Zero;
+            Native.EnumWindows(delegate(IntPtr candidate,IntPtr unused) {
+                int pid;
+                Native.GetWindowThreadProcessId(candidate,out pid);
+                if (pid == engine.Id && Native.GetWindow(candidate,4) == app.MainWindowHandle && Native.IsWindowVisible(candidate))
+                    h = candidate;
+                return true;
+            },IntPtr.Zero);
+            Require(h != IntPtr.Zero, "Missing initially selected browser");
+            InputTarget(h);
+            Console.WriteLine("PASS OS activation and keyboard target at managed startup");
+        }
+        static void Ctrl(IntPtr h, int key, int scan) {
+            var old = new byte[256];
+            Require(GetKeyboardState(old), "Missing test keyboard state");
+            var held = new byte[256];
+            held[17] = held[162] = 128;
+            try {
+                Require(SetKeyboardState(held), "Missing test modifier");
+                Key(InputTarget(h),key,scan);
+                WaitForTitle(h,key == 65 ? "-selected" : "probe-0-");
+            } finally { SetKeyboardState(old); }
+        }
+        static void ProbeOmnibox(Browser browser) {
+            if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) return;
+            IntPtr h = browser.Window;
+            InputTarget(h);
+            ClickInput(browser);
+            WaitForTitle(h,"probe-1-1-");
+            Ctrl(h,65,0x1e); // Native select all in the textarea.
+            Key(InputTarget(h),90,0x2c);
+            WaitForTitle(h,"probe-1-1-z-");
+            Ctrl(h,76,0x26); // Ctrl+L must reach Chromium, not the workbench.
+            WaitForTitle(h,"probe-0-");
+            foreach (char c in "data:text/html,<title>address-entered</title>")
+                Require(Native.PostMessageW(InputTarget(h),0x102,new IntPtr(c),new IntPtr(1)), "Omnibox character failed");
+            Pump(210);
+            Key(InputTarget(h),13,0x1c);
+            WaitForTitle(h,"address-entered");
+            Console.WriteLine("PASS {0} native Ctrl+A, Ctrl+L, address input and local navigation",browser.Id);
         }
         static Process StartHost(string profiles) {
             return Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--test-pipe \"" + profiles + "\"") {
@@ -183,16 +241,12 @@ namespace AliasMode.Workbench {
                     Require(host == IntPtr.Zero, "Workbench revealed an incomplete group");
                     IntPtr candidate = IntPtr.Zero;
                     Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
-                        int pid;
+                        int pid, ownerPid;
                         Native.GetWindowThreadProcessId(h, out pid);
-                        if (pid == app.Id && !Native.IsWindowVisible(h)) {
-                            EnumChildWindows(h, delegate(IntPtr c, IntPtr ignored) {
-                                int childPid;
-                                Native.GetWindowThreadProcessId(c, out childPid);
-                                if (engines.Any(p => p.Id == childPid)) candidate = h;
-                                return candidate == IntPtr.Zero;
-                            }, IntPtr.Zero);
-                        }
+                        if (!engines.Any(p => p.Id == pid)) return true;
+                        var owner = Native.GetWindow(h, 4);
+                        if (owner != IntPtr.Zero && Native.GetWindowThreadProcessId(owner, out ownerPid) != 0 &&
+                            ownerPid == app.Id && !Native.IsWindowVisible(owner)) candidate = owner;
                         return candidate == IntPtr.Zero;
                     }, IntPtr.Zero);
                     host = candidate;
@@ -200,10 +254,10 @@ namespace AliasMode.Workbench {
                 if (host == IntPtr.Zero) continue;
                 var group = new HashSet<int>();
                 int visible = 0, excluded = 0;
-                EnumChildWindows(host, delegate(IntPtr h, IntPtr unused) {
+                Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
                     int pid;
                     Native.GetWindowThreadProcessId(h, out pid);
-                    if (Native.GetParent(Native.GetParent(h)) == host && engines.Any(p => p.Id == pid)) {
+                    if (Native.GetWindow(h, 4) == host && engines.Any(p => p.Id == pid)) {
                         group.Add(pid);
                         if (ExcludedFromTaskbar(h)) excluded++;
                         if (Native.IsWindowVisible(h)) visible++;
@@ -271,11 +325,11 @@ namespace AliasMode.Workbench {
                     Require(!surfaced, "A standalone Chromium window became visible");
                     Console.WriteLine("PASS hidden launch {0}, no standalone window show event", engines.Count);
                 }
-                EnumChildWindows(host.MainWindowHandle, delegate(IntPtr h, IntPtr unused) {
+                Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
                     int pid;
                     Native.GetWindowThreadProcessId(h, out pid);
                     uint start, end;
-                    if (pid == engine.Id && Native.GetParent(Native.GetParent(h)) == host.MainWindowHandle &&
+                    if (pid == engine.Id && Native.GetWindow(h,4) == host.MainWindowHandle &&
                         firstShow.TryGetValue(h, out start) && firstHide.TryGetValue(h, out end) && end >= start)
                         Console.WriteLine("Window {0} initial show-to-hide interval: {1} ms", engines.Count, end - start);
                     return true;
@@ -347,6 +401,7 @@ namespace AliasMode.Workbench {
                 CheckDocked(app, processes, 3);
                 app.Refresh();
                 Require(app.MainWindowTitle.Contains("#1"), "Batch launch switched away from first profile");
+                CheckManagedActivation(app,processes[0]);
                 Console.WriteLine("PASS hidden staging until all three ready, then one visible host");
                 app.StandardInput.Close();
                 Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit failed");
@@ -398,16 +453,16 @@ namespace AliasMode.Workbench {
                 for (int i = 0; i < 3; i++) {
                     desk.SelectLayout(i, 1);
                     Pump(150);
-                    var focus = Native.GetFocus();
-                    Require(focus == windows[i].Window || Native.IsChild(windows[i].Window, focus), "Keyboard focus missed the selected profile");
+                    Require(windows[i].HasInputFocus, String.Format("Profile {0} did not activate: host {1}, active {2} focus {3} expected {4}", i,desk.Handle,Native.GetActiveWindow(),Native.GetFocus(),windows[i].Window));
                     Probe(windows[i]);
                     for (int j = 0; j < 3; j++) {
-                        Require(Native.GetParent(Native.GetParent(windows[j].Window)) == desk.Handle, "Parent mismatch");
+                        Require(Native.GetWindow(windows[j].Window,4) == desk.Handle &&
+                            (Native.GetWindowLongW(windows[j].Window,-16) & 0x40000000) == 0, "Expected an owned, non-child Chromium");
                         Require(ExcludedFromTaskbar(windows[j].Window), "Docked browser can publish a taskbar button");
                         Require(Native.IsWindowVisible(windows[j].Window) == (i == j), "Wrong tab visible");
                     }
                 }
-                Console.WriteLine("PASS reparent and switch through 3 tabs");
+                Console.WriteLine("PASS native activation and switching through 3 owned browsers");
                 if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) {
                     using (var other = new Form()) {
                         other.Show();
@@ -438,7 +493,7 @@ namespace AliasMode.Workbench {
                 Console.WriteLine("PASS taskbar exclusion after frame style reset");
                 desk.SelectLayout(0, 1);
                 Pump(180);
-                Require(windows.Select(w => Native.GetParent(w.Window)).Distinct().Count() == 3, "Shared viewport");
+                Require(windows.All(w => w.Owned), "Missing window owner");
                 Native.ShowWindow(windows[1].Window, 4);
                 TryDisplace(windows[0]);
                 Require(!Native.IsWindowVisible(windows[1].Window), "Inactive browser exposed");
@@ -450,6 +505,22 @@ namespace AliasMode.Workbench {
                         "Title drag changed single view");
                 }
                 Console.WriteLine("PASS fixed single view, hidden browser cannot surface");
+                var start = desk.Location;
+                var anchor = Bounds(windows[0]);
+                desk.Left += 25;
+                desk.Top += 18;
+                Pump(200);
+                Require(Bounds(windows[0]).Left == anchor.Left + desk.Left - start.X &&
+                    Bounds(windows[0]).Top == anchor.Top + desk.Top - start.Y, "Pane lost owner during move");
+                desk.Location = start;
+                desk.WindowState = FormWindowState.Minimized;
+                Pump(240);
+                Require(!windows.Any(w => Native.IsWindowVisible(w.Window)), "Pane survived minimization");
+                desk.WindowState = FormWindowState.Normal;
+                desk.Activate();
+                Pump(350);
+                Require(windows[0].CanReceiveInput && windows[0].HasInputFocus, "No keyboard after restore");
+                Console.WriteLine("PASS host move, minimize and restore");
                 desk.SelectLayout(0, 2);
                 Pump(180);
                 TryDisplace(windows[1]);
@@ -469,13 +540,19 @@ namespace AliasMode.Workbench {
                     "Individual detach failed");
                 desk.Append(windows[1]);
                 Pump(200);
-                Require(windows[1].Attached && Native.GetParent(Native.GetParent(windows[1].Window)) == desk.Handle, "Rejoin failed");
+                Require(windows[1].Owned && Native.GetWindow(windows[1].Window,4) == desk.Handle, "Rejoin failed");
                 if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) {
                     ClickInput(windows[1]);
                     ProbeReturn(windows[1], 3);
                     Console.WriteLine("PASS typing after detach and rejoin");
                 }
                 Console.WriteLine("PASS individual detach and rejoin");
+                for (int i = 0; i < 3; i++) {
+                    // A rejoined profile is appended, so original indexes are stale.
+                    Require(desk.ActivateProfile(windows[i].Id), "Could not select profile for address input");
+                    Pump(230);
+                    ProbeOmnibox(windows[i]);
+                }
                 desk.ReleaseAll();
                 Pump(300);
                 for (int i = 0; i < 3; i++) {

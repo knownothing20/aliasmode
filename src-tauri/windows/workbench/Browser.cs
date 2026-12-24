@@ -65,27 +65,26 @@ namespace AliasMode.Workbench {
         [DllImport("user32")] internal static extern bool ShowWindow(IntPtr hwnd, int cmd);
         [DllImport("user32")] internal static extern int GetWindowLongW(IntPtr hwnd, int index);
         [DllImport("user32", SetLastError=true)] static extern int SetWindowLongW(IntPtr hwnd, int index, int value);
-        [DllImport("user32", SetLastError=true)] static extern IntPtr SetParent(IntPtr hwnd, IntPtr parent);
+        [DllImport("user32", SetLastError=true)] static extern IntPtr SetWindowLongPtrW(IntPtr hwnd, int index, IntPtr value);
         [DllImport("kernel32")] static extern void SetLastError(int error);
         [DllImport("kernel32")] internal static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32")] internal static extern bool GetProcessTimes(SafeProcessHandle handle, out long created,
             out long exited, out long kernel, out long user);
-        [DllImport("user32")] internal static extern IntPtr SetFocus(IntPtr hwnd);
+        [DllImport("user32")] internal static extern IntPtr SetActiveWindow(IntPtr hwnd);
         [DllImport("user32")] internal static extern IntPtr GetActiveWindow();
         [DllImport("user32")] internal static extern IntPtr GetFocus();
         [DllImport("user32")] internal static extern bool IsChild(IntPtr parent, IntPtr child);
         [DllImport("shell32", CharSet=CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string command, out int count);
         [DllImport("kernel32")] static extern IntPtr LocalFree(IntPtr mem);
 
-        internal static void Reparent(IntPtr hwnd, IntPtr parent) {
+        internal static void SetOwner(IntPtr hwnd, IntPtr owner) {
+            // Never make another process's browser a WinForms child. Chromium
+            // needs normal top-level activation for the omnibox, pages and IME.
             SetLastError(0);
-            IntPtr previous = SetParent(hwnd, parent);
+            IntPtr previous = SetWindowLongPtrW(hwnd, -8, owner); // GWLP_HWNDPARENT
             int error = Marshal.GetLastWin32Error();
             if (previous == IntPtr.Zero && error != 0) throw new Win32Exception(error);
-            // Until WS_CHILD is cleared the desktop itself may be returned as parent.
-            IntPtr actual = GetParent(hwnd);
-            if (actual != parent && !(parent == IntPtr.Zero && actual == GetDesktopWindow()))
-                throw new InvalidOperationException("窗口未能切换到目标容器。");
+            if (GetWindow(hwnd, 4) != owner) throw new InvalidOperationException("窗口归属设置失败。");
         }
 
         internal static void Style(IntPtr hwnd, int index, int value) {
@@ -113,14 +112,14 @@ namespace AliasMode.Workbench {
         private Native.Placement before;
         private int style, extended;
         private IntPtr host;
-        // Each browser has its own clipping parent. Chromium can show its own
-        // HWND again, but can never make an inactive parent visible.
-        private Panel viewport;
-        private IntPtr moveHook, boundsHook;
+        private Desk desk;
+        private System.Drawing.Rectangle pane;
+        private IntPtr moveHook, boundsHook, showHook, activeHook;
         private Native.WindowEvent callback;
         private bool positioning;
         private const uint MoveStart = 0x000A, MoveEnd = 0x000B, LocationChanged = 0x800B;
-        private const int StyleIndex = -16, ExIndex = -20, Child = 0x40000000;
+        private const int StyleIndex = -16, ExIndex = -20, Popup = unchecked((int)0x80000000);
+        private const uint Foreground = 3, ObjectShow = 0x8002;
         private const int Frame = unchecked((int)0x80CF0000); // popup, caption, resize and system buttons
         internal bool Attached { get; private set; }
         internal bool Alive {
@@ -323,56 +322,53 @@ namespace AliasMode.Workbench {
             }
         }
 
-        // Chromium is a native child of another process. WinForms does not
-        // track it as ActiveControl. A click can reach the page while the
-        // keyboard still belongs to a strip button or another pane.
-        private sealed class Viewport : Panel {
-            internal Action Pressed;
-            protected override void WndProc(ref Message m) {
-                base.WndProc(ref m);
-                if (m.Msg != 0x0210 || Pressed == null) return; // WM_PARENTNOTIFY
-                int kind = (int)(m.WParam.ToInt64() & 0xffff);
-                if (kind == 0x201 || kind == 0x204 || kind == 0x207 || kind == 0x246)
-                    Pressed();
-            }
+        internal bool Owned {
+            get { return Attached && Alive && host != IntPtr.Zero && Native.GetWindow(Window, 4) == host; }
+        }
+
+        private bool ShouldShow {
+            get { return desk != null && !pane.IsEmpty && desk.Visible && desk.WindowState != FormWindowState.Minimized; }
         }
 
         internal bool CanReceiveInput {
-            get { return Attached && Alive && viewport != null && viewport.Visible &&
-                Native.GetParent(Window) == host && Native.IsWindowVisible(Window); }
+            get { return Owned && ShouldShow && Native.IsWindowVisible(Window); }
         }
 
         internal bool HasInputFocus {
             get {
                 IntPtr focused = Native.GetFocus();
-                return focused == Window || Native.IsChild(Window, focused);
+                return Native.GetActiveWindow() == Window &&
+                    (focused == Window || Native.IsChild(Window, focused));
             }
         }
 
         internal void Attach(Desk parent) {
             if (!Attached) Prepare();
-            if (viewport != null || !Alive || Native.GetParent(Window) != IntPtr.Zero)
+            if (desk != null || !Alive || Native.GetWindow(Window, 4) != IntPtr.Zero)
                 throw new InvalidOperationException("窗口归属已变化。");
-            viewport = new Viewport { Visible = false, TabStop = false, BackColor = parent.BackColor,
-                Pressed = () => parent.FocusPane(this) };
-            parent.Controls.Add(viewport);
-            host = viewport.Handle;
-            Native.Style(Window, StyleIndex, (style & ~Frame) | Child);
-            Native.Reparent(Window, host);
+            desk = parent;
+            host = parent.Handle;
+            Native.Style(Window, StyleIndex, (style & ~Frame) | Popup);
+            Native.SetOwner(Window, host);
             EnforceTaskbarStyle();
             int pid;
             uint thread = Native.GetWindowThreadProcessId(Window, out pid);
             if (thread == 0 || pid != Pid) throw new InvalidOperationException("浏览器已退出。");
             // Out-of-context events are delivered on the workbench UI thread.
-            // Restrict both subscriptions to this browser's own window thread.
+            // Only observe this browser window thread.
             callback = OnWindowEvent;
             moveHook = Native.SetWinEventHook(MoveStart, MoveEnd, IntPtr.Zero, callback, (uint)Pid, thread, 0);
             boundsHook = Native.SetWinEventHook(LocationChanged, LocationChanged, IntPtr.Zero, callback, (uint)Pid, thread, 0);
+            showHook = Native.SetWinEventHook(ObjectShow, ObjectShow, IntPtr.Zero, callback, (uint)Pid, thread, 0);
+            activeHook = Native.SetWinEventHook(Foreground, Foreground, IntPtr.Zero, callback, (uint)Pid, thread, 0);
+            if (moveHook == IntPtr.Zero || boundsHook == IntPtr.Zero || showHook == IntPtr.Zero || activeHook == IntPtr.Zero)
+                throw new InvalidOperationException("无法跟踪浏览器窗口。");
         }
 
         private void OnWindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time) {
             if (hwnd != Window || obj != 0 || child != 0 || !Attached || positioning) return;
-            if (kind == MoveStart && Alive && Native.GetParent(Window) == host)
+            if (kind == Foreground && CanReceiveInput) desk.RememberPane(this);
+            if (kind == MoveStart && Owned)
                 Native.PostMessageW(Window, 0x001F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE
             Pin();
         }
@@ -386,56 +382,48 @@ namespace AliasMode.Workbench {
         }
 
         internal void Pin() {
-            if (positioning || !Attached || viewport == null || !Alive ||
-                Native.GetParent(Window) != host || Native.IsHungAppWindow(Window)) return;
-            // Chromium may rewrite its extended styles after initializing its
-            // native frame. Check inactive panes too, without showing them.
+            if (positioning || !Owned || Native.IsHungAppWindow(Window)) return;
             try { EnforceTaskbarStyle(); }
             catch (Win32Exception) { return; }
-            if (!viewport.Visible) return;
-            Native.Rect outer, inner;
-            if (!Native.GetWindowRect(host, out outer) || !Native.GetWindowRect(Window, out inner)) return;
-            int width = outer.Right - outer.Left, height = outer.Bottom - outer.Top;
-            if (width <= 0 || height <= 0) return;
+            if (!ShouldShow) {
+                if (Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 0);
+                return;
+            }
+            var screen = desk.RectangleToScreen(pane);
+            Native.Rect inner;
+            if (!Native.GetWindowRect(Window, out inner) || screen.Width <= 0 || screen.Height <= 0) return;
             int current = Native.GetWindowLongW(Window, StyleIndex);
-            if ((current & 0x31000000) == 0x10000000 && inner.Left == outer.Left &&
-                inner.Top == outer.Top && inner.Right == outer.Right && inner.Bottom == outer.Bottom) return;
+            if ((current & 0x31000000) == 0x10000000 && inner.Left == screen.Left &&
+                inner.Top == screen.Top && inner.Right == screen.Right && inner.Bottom == screen.Bottom) return;
             positioning = true;
             try {
                 if ((current & 0x21000000) != 0) Native.ShowWindow(Window, 4);
-                // NOZORDER | NOACTIVATE | SHOWWINDOW. Never raise the child
-                // above sibling viewports or move focus during a correction.
-                Native.SetWindowPos(Window, IntPtr.Zero, 0, 0, width, height, 0x54);
+                // Keep all visible panes in the owner's group, never topmost.
+                Native.SetWindowPos(Window, IntPtr.Zero, screen.Left, screen.Top, screen.Width, screen.Height, 0x254);
             } finally { positioning = false; }
         }
 
         internal void Place(System.Drawing.Rectangle bounds) {
-            if (!Alive || !Attached || Native.GetParent(Window) != host) return;
-            if (bounds.IsEmpty) { viewport.Hide(); return; }
-            viewport.Bounds = bounds;
-            viewport.Show();
+            pane = bounds;
             Pin();
         }
 
         internal bool RequestClose() {
-            // Let Chromium handle beforeunload, downloads and session persistence.
-            // Never close a detached window, retry automatically or kill the process.
-            return !Alive || (Attached && Native.GetParent(Window) == host &&
-                Native.PostMessageW(Window, 0x0010, IntPtr.Zero, IntPtr.Zero)); // WM_CLOSE
+            return !Alive || (Owned && Native.PostMessageW(Window, 0x0010, IntPtr.Zero, IntPtr.Zero));
         }
 
         private void Unwatch() {
             if (moveHook != IntPtr.Zero) Native.UnhookWinEvent(moveHook);
             if (boundsHook != IntPtr.Zero) Native.UnhookWinEvent(boundsHook);
-            moveHook = boundsHook = IntPtr.Zero;
+            if (showHook != IntPtr.Zero) Native.UnhookWinEvent(showHook);
+            if (activeHook != IntPtr.Zero) Native.UnhookWinEvent(activeHook);
+            moveHook = boundsHook = showHook = activeHook = IntPtr.Zero;
             callback = null;
         }
 
         private void DropViewport() {
-            if (viewport != null) {
-                viewport.Dispose();
-                viewport = null;
-            }
+            desk = null;
+            pane = System.Drawing.Rectangle.Empty;
             host = IntPtr.Zero;
             Attached = false;
         }
@@ -443,12 +431,12 @@ namespace AliasMode.Workbench {
         internal void Restore() {
             Unwatch();
             if (!Attached || !Alive) { DropViewport(); return; }
-            IntPtr parent = Native.GetParent(Window);
+            IntPtr parent = Native.GetWindow(Window, 4);
             if (parent != host && parent != IntPtr.Zero && parent != Native.GetDesktopWindow())
                 throw new InvalidOperationException("窗口归属已变化。");
             Native.ShowWindow(Window, 0);
             try {
-                if (host != IntPtr.Zero && parent == host) Native.Reparent(Window, IntPtr.Zero);
+                if (host != IntPtr.Zero && parent == host) Native.SetOwner(Window, IntPtr.Zero);
                 Native.Style(Window, StyleIndex, style);
                 Native.Style(Window, ExIndex, extended);
                 if (!Native.SetWindowPos(Window, IntPtr.Zero, 0, 0, 0, 0, 0x37)
