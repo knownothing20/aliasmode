@@ -12,6 +12,31 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AliasMode.Workbench {
     internal static class Native {
+        internal const int AppWindow = 0x00040000, ToolWindow = 0x00000080;
+        [ComImport, Guid("56FDF342-FD6D-11D0-958A-006097C9A090"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ITaskbarList {
+            [PreserveSig] int HrInit();
+            [PreserveSig] int AddTab(IntPtr hwnd);
+            [PreserveSig] int DeleteTab(IntPtr hwnd);
+        }
+        [ComImport, Guid("56FDF344-FD6D-11D0-958A-006097C9A090")]
+        private class TaskbarList {}
+        [DllImport("user32")] private static extern IntPtr GetShellWindow();
+
+        internal static void RemoveTaskButton(IntPtr window) {
+            // A browser can register a button independently of its visibility.
+            // Remove only this HWND's entry, never the host or a whole app group.
+            if (GetShellWindow() == IntPtr.Zero) return;
+            ITaskbarList list = null;
+            try {
+                list = (ITaskbarList)new TaskbarList();
+                if (list.HrInit() >= 0) list.DeleteTab(window);
+            } catch (COMException) {
+                // Explorer may be restarting. The native styles still apply.
+            } finally {
+                if (list != null) Marshal.ReleaseComObject(list);
+            }
+        }
         [StructLayout(LayoutKind.Sequential)]
         internal struct Rect { public int Left, Top, Right, Bottom; }
         [StructLayout(LayoutKind.Sequential)]
@@ -207,13 +232,17 @@ namespace AliasMode.Workbench {
             style = Native.GetWindowLongW(Window, StyleIndex) & ~0x31000000; // placement restores visible/min/max
             extended = Native.GetWindowLongW(Window, ExIndex);
             Attached = true;
-            if (!visible) {
-                // First show must happen inside the viewport. A later explicit
-                // detach should restore a normal standalone browser.
-                before.Show = 1;
-            } else {
-                if (before.Show != 1) Native.ShowWindow(Window, 9);
-                Native.ShowWindow(Window, 0);
+            if (!visible) before.Show = 1;
+            else Native.ShowWindow(Window, 0);
+            // Exclude this HWND from the shell before creating the host or
+            // changing its parent. Clearing APPWINDOW alone still lets Windows
+            // create a taskbar button for an unowned top-level window.
+            try {
+                Native.Style(Window, ExIndex, (extended & ~Native.AppWindow) | Native.ToolWindow);
+                Native.RemoveTaskButton(Window);
+            } catch {
+                Restore();
+                throw;
             }
         }
 
@@ -225,8 +254,8 @@ namespace AliasMode.Workbench {
             parent.Controls.Add(viewport);
             host = viewport.Handle;
             Native.Style(Window, StyleIndex, (style & ~Frame) | Child);
-            Native.Style(Window, ExIndex, extended & ~0x40000); // WS_EX_APPWINDOW
             Native.Reparent(Window, host);
+            EnforceTaskbarStyle();
             int pid;
             uint thread = Native.GetWindowThreadProcessId(Window, out pid);
             if (thread == 0 || pid != Pid) throw new InvalidOperationException("浏览器已退出。");
@@ -244,9 +273,22 @@ namespace AliasMode.Workbench {
             Pin();
         }
 
+        private void EnforceTaskbarStyle() {
+            int current = Native.GetWindowLongW(Window, ExIndex);
+            int target = (current & ~Native.AppWindow) | Native.ToolWindow;
+            if (current == target) return;
+            Native.Style(Window, ExIndex, target);
+            Native.RemoveTaskButton(Window);
+        }
+
         internal void Pin() {
-            if (positioning || !Attached || viewport == null || !viewport.Visible || !Alive ||
+            if (positioning || !Attached || viewport == null || !Alive ||
                 Native.GetParent(Window) != host || Native.IsHungAppWindow(Window)) return;
+            // Chromium may rewrite its extended styles after initializing its
+            // native frame. Check inactive panes too, without showing them.
+            try { EnforceTaskbarStyle(); }
+            catch (Win32Exception) { return; }
+            if (!viewport.Visible) return;
             Native.Rect outer, inner;
             if (!Native.GetWindowRect(host, out outer) || !Native.GetWindowRect(Window, out inner)) return;
             int width = outer.Right - outer.Left, height = outer.Bottom - outer.Top;

@@ -1555,6 +1555,7 @@ export class Launcher {
     keepAlive = false,
     geolocation?: ProfileGeolocation,
     softwareHost = false,
+    groupedWindow = false,
   ): string[] {
     const { chromeArgs } = splitLaunchUrls(launchArgs);
     const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
@@ -1629,7 +1630,9 @@ export class Launcher {
       // The engine draws the badge on the browser's taskbar, Dock and window icons; an engine
       // without the switch ignores it.
       const badge = profileBadge(profile.name, displayNo);
-      if (badge) args.push(`--aliasmode-window-badge=${badge}`);
+      // The workbench labels its own tabs. Do not have Chromium publish a
+      // separate taskbar overlay for a window that will be embedded.
+      if (badge && !groupedWindow) args.push(`--aliasmode-window-badge=${badge}`);
     }
     args.push(`--force-webrtc-ip-handling-policy=${webRtcPolicy(profile)}`);
     // The engine sends no WebRTC packet behind the proxy, and shows a page the proxy's exit IP as
@@ -2410,15 +2413,18 @@ export class Launcher {
         this.log(`proxy relay ready for ${profileId}`);
         profile = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy relay startup");
       }
-      const args = this.buildArgs(
-        profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
-        softwareHost,
-      );
       const dock = opts.workbench === true && this.hostPlatform === "win32"
         && profile.chromiumRuntime === "aliasmode" && !headless;
+      const args = this.buildArgs(
+        profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
+        softwareHost, dock,
+      );
       // Identify only windows explicitly launched for the waiting workbench.
       // A forwarded Chromium switch alone must never enable windowsHide.
-      if (dock) args.unshift("--aliasmode-workbench-start-hidden");
+      if (dock) {
+        args.unshift("--aliasmode-workbench-start-hidden");
+        this.log("workbench: grouped launch requested, standalone badge disabled");
+      }
       this.log(`launching ${profileId} on port ${port} (seed ${profile.fingerprintSeed})`);
       launchStartedAt = Date.now();
       this.verifiedExternal.delete(profileId);

@@ -113,6 +113,18 @@ namespace AliasMode.Workbench {
                     scan = Task.Run(() => Browser.Discover(Program.Runtime, profiles));
                 }
                 var found = Browser.WindowsFor(engines.Where(e => pending.ContainsKey(e.Id)));
+                if (desk == null) {
+                    // Suppress every ready sibling before constructing the first
+                    // host. Cold WinForms startup must not leave the other
+                    // browsers as independent taskbar candidates.
+                    var batch = pending.Keys.Select(id => found.Where(b => b.Id == id && b.Alive).ToArray())
+                        .Where(matches => matches.Length == 1).Take(4).Select(matches => matches[0]).ToList();
+                    if (batch.Count > 0) {
+                        foreach (var b in batch) pending.Remove(b.Id);
+                        background.UnionWith(pending.Keys);
+                        OpenDesk(batch);
+                    }
+                }
                 foreach (var id in pending.Keys.ToArray()) {
                     if (!pending.ContainsKey(id)) continue;
                     var matches = found.Where(b => b.Id == id && b.Alive).ToArray();
@@ -122,7 +134,7 @@ namespace AliasMode.Workbench {
                         // The first ready browser wins. A later sibling in
                         // this batch must not replace the page being read.
                         background.UnionWith(pending.Keys);
-                        try { Dock(matches[0], activate); }
+                        try { desk.Append(matches[0], activate); }
                         catch { matches[0].RevealIfUndocked(); throw; }
                     } else if (pending[id] <= DateTime.UtcNow) {
                         foreach (var b in matches) b.RevealIfUndocked();
@@ -138,26 +150,27 @@ namespace AliasMode.Workbench {
             }
         }
 
-        private void Dock(Browser b, bool activate) {
-            if (desk == null) {
-                // Hide the first top-level browser before constructing the
-                // WinForms controls, which can be slow on a cold start.
-                b.Prepare();
-                try {
-                    desk = new Desk(new List<Browser> { b });
-                    desk.CloseRequested += ForgetPending;
-                    desk.FormClosed += delegate {
-                        desk = null;
-                        ForgetPending();
-                    };
-                    desk.Show();
-                } catch {
+        private void OpenDesk(List<Browser> batch) {
+            try {
+                foreach (var b in batch) b.Prepare();
+                desk = new Desk(batch);
+                desk.CloseRequested += ForgetPending;
+                desk.FormClosed += delegate {
                     desk = null;
-                    b.Restore();
-                    throw;
+                    ForgetPending();
+                };
+                desk.Show();
+            } catch (Exception failure) {
+                desk = null;
+                var errors = new List<Exception> { failure };
+                foreach (var b in batch) {
+                    try {
+                        if (b.Attached) b.Restore();
+                        else b.RevealIfUndocked();
+                    } catch (Exception problem) { errors.Add(problem); }
                 }
-            } else {
-                desk.Append(b, activate);
+                if (errors.Count > 1) throw new AggregateException(errors);
+                throw;
             }
         }
 

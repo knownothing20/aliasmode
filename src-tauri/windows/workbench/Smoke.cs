@@ -14,6 +14,8 @@ namespace AliasMode.Workbench {
         [DllImport("user32")] static extern bool EnumChildWindows(IntPtr hwnd, Native.Visitor visit, IntPtr data);
         [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+        [DllImport("kernel32", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(
+            Microsoft.Win32.SafeHandles.SafeProcessHandle process, uint flags, System.Text.StringBuilder path, ref int length);
         [DllImport("user32")] static extern IntPtr GetThreadDesktop(uint thread);
         [DllImport("user32", CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(
             IntPtr handle, int index, System.Text.StringBuilder name, int size, out int needed);
@@ -48,8 +50,14 @@ namespace AliasMode.Workbench {
                 int pid;
                 Require(Int32.TryParse(wrapper.StandardOutput.ReadLine(), out pid), "Bun launch failed");
                 var process = Process.GetProcessById(pid);
-                Require(String.Equals(process.MainModule.FileName, Program.Runtime, StringComparison.OrdinalIgnoreCase),
-                    "Unexpected browser executable");
+                // The PID is returned before the Windows loader has populated
+                // MainModule. Query the process image directly instead.
+                int length = 32768;
+                var path = new System.Text.StringBuilder(length);
+                using (var handle = Native.OpenProcess(0x1000, false, pid))
+                    Require(!handle.IsInvalid && QueryFullProcessImageName(handle, 0, path, ref length) &&
+                        String.Equals(path.ToString(), Program.Runtime, StringComparison.OrdinalIgnoreCase),
+                        "Unexpected browser executable");
                 return process;
             }
         }
@@ -100,20 +108,26 @@ namespace AliasMode.Workbench {
                 var host = app.MainWindowHandle;
                 if (host == IntPtr.Zero) continue;
                 var group = new HashSet<int>();
-                int visible = 0;
+                int visible = 0, excluded = 0;
                 EnumChildWindows(host, delegate(IntPtr h, IntPtr unused) {
                     int pid;
                     Native.GetWindowThreadProcessId(h, out pid);
                     if (Native.GetParent(Native.GetParent(h)) == host && engines.Any(p => p.Id == pid)) {
                         group.Add(pid);
+                        if (ExcludedFromTaskbar(h)) excluded++;
                         if (Native.IsWindowVisible(h)) visible++;
                     }
                     return true;
                 }, IntPtr.Zero);
                 total = group.Count; shown = visible;
-                if (group.Count == expected && visible == 1) return;
+                if (group.Count == expected && visible == 1 && excluded == expected) return;
             } while (wait.Elapsed.TotalSeconds < 12);
             throw new InvalidOperationException("Expected " + expected + " engines, found " + total + ", visible " + shown);
+        }
+
+        static bool ExcludedFromTaskbar(IntPtr h) {
+            int style = Native.GetWindowLongW(h, -20);
+            return (style & (Native.AppWindow | Native.ToolWindow)) == Native.ToolWindow;
         }
 
         static void ObserveLaunch(Process host, List<Process> engines, string profiles) {
@@ -257,6 +271,7 @@ namespace AliasMode.Workbench {
                 Require(windows.Select(b => b.Id).Distinct().Count() == 3, "Duplicate profile");
                 Pump(750);
                 var styles = windows.Select(b => Native.GetWindowLongW(b.Window, -16)).ToArray();
+                var exStyles = windows.Select(b => Native.GetWindowLongW(b.Window, -20)).ToArray();
                 var before = windows.Select(Bounds).ToArray();
                 Console.WriteLine("PASS isolated AliasMode Chromium discovery");
                 desk = new Desk(windows);
@@ -276,10 +291,16 @@ namespace AliasMode.Workbench {
                     Require(focus == windows[i].Window || Native.IsChild(windows[i].Window, focus), "Keyboard focus missed the selected profile");
                     for (int j = 0; j < 3; j++) {
                         Require(Native.GetParent(Native.GetParent(windows[j].Window)) == desk.Handle, "Parent mismatch");
+                        Require(ExcludedFromTaskbar(windows[j].Window), "Docked browser can publish a taskbar button");
                         Require(Native.IsWindowVisible(windows[j].Window) == (i == j), "Wrong tab visible");
                     }
                 }
                 Console.WriteLine("PASS reparent and switch through 3 tabs");
+                var inactive = windows[0].Window;
+                Native.Style(inactive, -20, (Native.GetWindowLongW(inactive, -20) & ~Native.ToolWindow) | Native.AppWindow);
+                Pump(780);
+                Require(ExcludedFromTaskbar(inactive) && !Native.IsWindowVisible(inactive), "Inactive browser regained a taskbar entry");
+                Console.WriteLine("PASS taskbar exclusion after frame style reset");
                 desk.SelectLayout(0, 1);
                 Pump(180);
                 Require(windows.Select(w => Native.GetParent(w.Window)).Distinct().Count() == 3, "Shared viewport");
@@ -323,6 +344,7 @@ namespace AliasMode.Workbench {
                         String.Format("Window {0}: alive {1}, parent {2}, visible {3}, attached {4}, style {5:X}, before {6:X}",
                             i, w.Alive, Native.GetParent(w.Window), Native.IsWindowVisible(w.Window), w.Attached, Native.GetWindowLongW(w.Window, -16), styles[i]));
                     Require(Native.GetWindowLongW(w.Window, -16) == styles[i], "Style not restored");
+                    Require(Native.GetWindowLongW(w.Window, -20) == exStyles[i], "Taskbar styles not restored");
                     Require(Bounds(w).Equals(before[i]), "Placement not restored");
                 }
                 Console.WriteLine("PASS original HWND, styles, geometry and visibility restored");
