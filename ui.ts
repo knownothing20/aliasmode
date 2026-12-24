@@ -3041,7 +3041,9 @@ export async function handleUiRequest(
     if (!profile) return Response.json({ ok: false, error: "no such profile" }, { status: 404 });
     try {
       if (action[2] === "open") {
-        const r = await launcher.start(id);
+        const dock = process.platform === "win32" && profile.chromiumRuntime === "aliasmode"
+          && new URL(req.url).searchParams.get("workbench") === "1";
+        const r = dock ? await launcher.start(id, [], { workbench: true }) : await launcher.start(id);
         options.scripts?.scheduler?.enqueueOpen(id);
         showIpCheck(r);
         return openResponse(profile, r);

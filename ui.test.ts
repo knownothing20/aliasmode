@@ -323,6 +323,21 @@ test("open/close routes call the launcher", async () => {
   s.close();
 });
 
+test("dashboard only requests a workbench launch for an explicit grouped AliasMode open", async () => {
+  const s = store();
+  const calls: unknown[][] = [];
+  const launcher = { start: async (...args: unknown[]) => { calls.push(args); return { port: 9333 }; } } as any;
+  const open = (id: string, query: string) => handleUiRequest(
+    new Request(`http://x/ui/api/profiles/${id}/open${query}`, { method: "POST" }), launcher, s);
+  s.upsertProfile({ ...s.getProfile("k1d0cd11")!, id: "docktest", chromiumRuntime: "aliasmode" });
+  await open("k1d0cd11", "?workbench=1");
+  await open("docktest", "");
+  await open("docktest", "?workbench=1");
+  expect(calls).toEqual([["k1d0cd11"], ["docktest"], process.platform === "win32"
+    ? ["docktest", [], { workbench: true }] : ["docktest"]]);
+  s.close();
+});
+
 test("Firefox open responses do not expose the internal port", async () => {
   const s = store();
   s.upsertProfile(firefoxProfile(s, "firefox-open"));

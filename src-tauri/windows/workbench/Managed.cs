@@ -47,8 +47,18 @@ namespace AliasMode.Workbench {
                 return;
             }
             if (verb == "ready") {
-                // An explicit restore or cancellation takes precedence over late completion.
-                if (!starting.Remove(id) || !pending.ContainsKey(id)) return;
+                // A release during startup wins over a late completion. Never
+                // re-dock it or leave a newly created window inaccessible.
+                if (!starting.Remove(id)) {
+                    if (!pending.ContainsKey(id)) {
+                        try {
+                            var late = Browser.Discover(Program.Runtime, profiles).Where(e => e.Id == id && e.StartHidden);
+                            foreach (var b in Browser.WindowsFor(late)) b.RevealIfUndocked();
+                        } catch (Exception ex) { MessageBox.Show(ex.Message, "AliasMode · 单窗口"); }
+                    }
+                    return;
+                }
+                if (!pending.ContainsKey(id)) return;
             } else if (verb == "open") {
                 starting.Add(id);
             } else if (verb != "show") return;
@@ -112,8 +122,10 @@ namespace AliasMode.Workbench {
                         // The first ready browser wins. A later sibling in
                         // this batch must not replace the page being read.
                         background.UnionWith(pending.Keys);
-                        Dock(matches[0], activate);
+                        try { Dock(matches[0], activate); }
+                        catch { matches[0].RevealIfUndocked(); throw; }
                     } else if (pending[id] <= DateTime.UtcNow) {
+                        foreach (var b in matches) b.RevealIfUndocked();
                         pending.Remove(id);
                         background.Remove(id);
                         if (!starting.Remove(id))

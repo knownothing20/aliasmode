@@ -365,7 +365,7 @@ export interface SpawnedProcess {
   spawnFailed?: Promise<string | null>;
 }
 
-export type SpawnFn = (binary: string, args: string[], env?: Record<string, string>) => SpawnedProcess;
+export type SpawnFn = (binary: string, args: string[], env?: Record<string, string>, windowsHide?: boolean) => SpawnedProcess;
 
 /**
  * AliasMode Chromium is built without Google API keys, so its first tab showed a "Google API keys
@@ -697,6 +697,8 @@ export interface BrowserOpenOptions {
 }
 
 export interface LaunchStartOptions extends BrowserOpenOptions {
+  /** A local Windows workbench is waiting to display this browser as a child. */
+  workbench?: boolean;
   autoNavigate?: boolean;
   /** Cloud/remote coordinators own their session restore instead. */
   restoreLocalSession?: boolean;
@@ -2412,6 +2414,11 @@ export class Launcher {
         profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
         softwareHost,
       );
+      const dock = opts.workbench === true && this.hostPlatform === "win32"
+        && profile.chromiumRuntime === "aliasmode" && !headless;
+      // Identify only windows explicitly launched for the waiting workbench.
+      // A forwarded Chromium switch alone must never enable windowsHide.
+      if (dock) args.unshift("--aliasmode-workbench-start-hidden");
       this.log(`launching ${profileId} on port ${port} (seed ${profile.fingerprintSeed})`);
       launchStartedAt = Date.now();
       this.verifiedExternal.delete(profileId);
@@ -2462,6 +2469,7 @@ export class Launcher {
           spawnVerifiedBinary.path,
           args,
           profile.chromiumRuntime ? { ...ALIASMODE_CHROMIUM_ENV, ...(fontconfigFile ? { FONTCONFIG_FILE: fontconfigFile } : {}) } : undefined,
+          dock,
         );
       } catch {
         throw new BrowserLaunchError("process_spawn");
@@ -5855,9 +5863,9 @@ async function killProcessGroup(processGroupId: number): Promise<void> {
   await signalUnixTarget(-processGroupId);
 }
 
-export const defaultSpawn: SpawnFn = (binary, args, env) => {
+export const defaultSpawn: SpawnFn = (binary, args, env, windowsHide = false) => {
   const detached = process.platform === "linux";
-  const proc = Bun.spawn([binary, ...args], { stdout: "ignore", stderr: "ignore", detached, ...(env ? { env: { ...process.env, ...env } } : {}) });
+  const proc = Bun.spawn([binary, ...args], { stdout: "ignore", stderr: "ignore", detached, windowsHide, ...(env ? { env: { ...process.env, ...env } } : {}) });
   const root = detached ? readLinuxProcessRecord(proc.pid) : null;
   const ownsGroup = root?.processGroupId === proc.pid;
   return {

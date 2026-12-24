@@ -110,6 +110,7 @@ import {
   fetchPendingCookies,
   clearPendingCookies,
   openProfile,
+  openWorkbenchProfile,
   closeProfile,
   restartProfile,
   raiseProfile,
@@ -1870,7 +1871,7 @@ function App() {
   const [singleWindow, setSingleWindow] = useState(() => readPref("am-single-window") !== "off");
   const openCountedProfile = async (id: string) => {
     const result = localDesktop && singleWindow && canDock(profiles.find((p) => p.id === id))
-      ? await openInWorkbench(id, openProfile, (action, profileId) =>
+      ? await openInWorkbench(id, openWorkbenchProfile, (action, profileId) =>
         desktopInvoke()!("open_workbench", { profiles: [profileId], action }))
       : await openProfile(id);
     if (result?.ok !== false) supportPrompt.note({ kind: "open" });

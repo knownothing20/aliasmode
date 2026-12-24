@@ -646,6 +646,9 @@ export async function clearPendingCookies(id: string): Promise<{ ok: boolean; re
 
 export const openProfile = (id: string, force = false) =>
   post(`/ui/api/profiles/${encodeURIComponent(id)}/open${force ? "?force=1" : ""}`);
+/** Only call after the Windows workbench has accepted this profile. */
+export const openWorkbenchProfile = (id: string) =>
+  post(`/ui/api/profiles/${encodeURIComponent(id)}/open?workbench=1`);
 export const closeProfile = (id: string) => post(`/ui/api/profiles/${encodeURIComponent(id)}/close`);
 /** Close and open again, so saved proxy and fingerprint changes apply. */
 export async function restartProfile(id: string): Promise<any> {

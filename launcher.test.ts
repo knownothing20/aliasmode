@@ -5640,6 +5640,36 @@ test("Chromium 155 on a scaled Windows display reports the screen in CSS pixels,
   ]);
 });
 
+test("only grouped desktop AliasMode Chromium launches start hidden on Windows", async () => {
+  for (const [hostPlatform, grouped, hidden] of [
+    ["win32", true, true], ["win32", false, false], ["linux", true, false],
+  ] as const) {
+    const store = new ProfileStore(":memory:");
+    const profile = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
+    store.upsertProfile(profile);
+    const f = fleet();
+    const spawns: [string, boolean][] = [];
+    const launcher = newLauncher(store, f, [], undefined, undefined, {
+      hostPlatform, hostArch: "x64", chromiumRuntimeRoot: "/fake/runtimes",
+      ensureAliasmodeChromium: async () => "/fake/runtimes/chrome.exe",
+      captureFingerprint: async () => null,
+      spawn: (bin, args, env, hide) => {
+        spawns.push([args[0]!, !!hide]);
+        return f.spawn(bin, args, env);
+      },
+    });
+    try {
+      await launcher.start(profile.id, [], { workbench: grouped });
+      expect(spawns).toHaveLength(1);
+      expect(spawns[0]![1]).toBe(hidden);
+      expect(spawns[0]![0] === "--aliasmode-workbench-start-hidden").toBe(hidden);
+    } finally {
+      await launcher.stop(profile.id);
+      store.close();
+    }
+  }
+});
+
 test("only Chromium 155 gets a window label and icon badge, through launch switches", async () => {
   const launch = async (hostPlatform: NodeJS.Platform, engine: "aliasmode" | "cloakbrowser") => {
     const store = new ProfileStore(":memory:");

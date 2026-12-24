@@ -26,6 +26,7 @@ namespace AliasMode.Workbench {
         [DllImport("user32")] internal static extern bool PostMessageW(IntPtr hwnd, int message, IntPtr w, IntPtr l);
         [DllImport("user32")] internal static extern bool EnumWindows(Visitor visit, IntPtr data);
         [DllImport("user32")] internal static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32")] internal static extern int GetWindowTextLengthW(IntPtr hwnd);
         [DllImport("user32")] internal static extern bool IsHungAppWindow(IntPtr hwnd);
         [DllImport("user32")] internal static extern IntPtr GetWindow(IntPtr hwnd, int cmd);
         [DllImport("user32")] internal static extern IntPtr GetParent(IntPtr hwnd);
@@ -82,6 +83,7 @@ namespace AliasMode.Workbench {
         internal readonly IntPtr Window;
         internal readonly int Pid;
         internal readonly string Id, Label;
+        private readonly bool startHidden;
         private Native.Placement before;
         private int style, extended;
         private IntPtr host;
@@ -102,14 +104,16 @@ namespace AliasMode.Workbench {
             }
         }
         public override string ToString() { return Label + "   ·   " + Id; }
-        internal Browser(IntPtr window, int pid, string id, string label) {
+        internal Browser(IntPtr window, int pid, string id, string label, bool startHidden = false) {
             Window = window; Pid = pid; Id = id; Label = label;
+            this.startHidden = startHidden;
         }
 
         internal sealed class Engine {
             internal int Pid;
             internal string Id, Label;
             internal long Started;
+            internal bool StartHidden;
         }
 
         private static long Started(int pid) {
@@ -148,51 +152,69 @@ namespace AliasMode.Workbench {
                     name = name == null ? id : name.Substring(label.Length).TrimEnd(' ', '—');
                     int pid = Convert.ToInt32(item["ProcessId"]);
                     long started = Started(pid);
-                    if (started != 0) found.Add(new Engine { Pid = pid, Id = id, Label = name, Started = started });
+                    if (started != 0) found.Add(new Engine {
+                        Pid = pid, Id = id, Label = name, Started = started,
+                        StartHidden = args.Length > 1 && args[1] == "--aliasmode-workbench-start-hidden"
+                    });
                 }
             }
             return found;
         }
 
         internal static List<Browser> Find(string runtime, string profiles) {
-            return WindowsFor(Discover(runtime, profiles));
+            return WindowsFor(Discover(runtime, profiles)).GroupBy(w => w.Id)
+                .Where(group => group.Count() == 1).Select(group => group.Single()).ToList();
         }
 
         internal static List<Browser> WindowsFor(IEnumerable<Engine> engines) {
             var found = new List<Browser>();
             var byPid = engines.ToDictionary(e => e.Pid);
             if (byPid.Count == 0) return found;
-            var windows = new Dictionary<int, IntPtr>();
+            var windows = new List<KeyValuePair<int, IntPtr>>();
             Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
                 int pid;
                 Native.GetWindowThreadProcessId(h, out pid);
-                if (byPid.ContainsKey(pid) && Native.IsWindowVisible(h) && Native.GetWindow(h, 4) == IntPtr.Zero) {
+                Engine engine;
+                if (byPid.TryGetValue(pid, out engine) && Native.GetWindow(h, 4) == IntPtr.Zero) {
                     var type = new StringBuilder(128);
                     Native.GetClassName(h, type, type.Capacity);
                     // A second unowned window makes this profile ambiguous.
-                    if (type.ToString() == "Chrome_WidgetWin_1")
-                        windows[pid] = windows.ContainsKey(pid) ? IntPtr.Zero : h;
+                    if (type.ToString() == "Chrome_WidgetWin_1" &&
+                        (Native.IsWindowVisible(h) || (engine.StartHidden && Native.GetWindowTextLengthW(h) > 0)))
+                        windows.Add(new KeyValuePair<int, IntPtr>(pid, h));
                 }
                 return true;
             }, IntPtr.Zero);
             foreach (var pair in windows) {
                 var engine = byPid[pair.Key];
                 if (pair.Value != IntPtr.Zero && Started(engine.Pid) == engine.Started)
-                    found.Add(new Browser(pair.Value, engine.Pid, engine.Id, engine.Label));
+                    found.Add(new Browser(pair.Value, engine.Pid, engine.Id, engine.Label, engine.StartHidden));
             }
             return found.OrderBy(b => b.Label).ToList();
         }
 
+        internal void RevealIfUndocked() {
+            if (startHidden && Alive && !Attached && Native.GetParent(Window) == IntPtr.Zero &&
+                !Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 4);
+        }
+
         internal void Prepare() {
             before.Size = Marshal.SizeOf(typeof(Native.Placement));
-            if (Attached || !Alive || !Native.IsWindowVisible(Window) || Native.IsHungAppWindow(Window)
+            bool visible = Native.IsWindowVisible(Window);
+            if (Attached || !Alive || (!visible && !startHidden) || Native.IsHungAppWindow(Window)
                 || Native.GetParent(Window) != IntPtr.Zero || !Native.GetWindowPlacement(Window, ref before))
                 throw new InvalidOperationException("窗口已变化或未响应，请刷新后重试。");
             style = Native.GetWindowLongW(Window, StyleIndex) & ~0x31000000; // placement restores visible/min/max
             extended = Native.GetWindowLongW(Window, ExIndex);
             Attached = true;
-            if (before.Show != 1) Native.ShowWindow(Window, 9);
-            Native.ShowWindow(Window, 0);
+            if (!visible) {
+                // First show must happen inside the viewport. A later explicit
+                // detach should restore a normal standalone browser.
+                before.Show = 1;
+            } else {
+                if (before.Show != 1) Native.ShowWindow(Window, 9);
+                Native.ShowWindow(Window, 0);
+            }
         }
 
         internal void Attach(Form parent) {

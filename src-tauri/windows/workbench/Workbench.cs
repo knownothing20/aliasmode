@@ -205,6 +205,7 @@ namespace AliasMode.Workbench {
         internal void Append(Browser b, bool activate = true) {
             if (items.Any(w => w.Id == b.Id && w.Alive)) { ActivateProfile(b.Id); return; }
             if (items.Count >= 4) {
+                b.RevealIfUndocked();
                 MessageBox.Show(this, "工作台最多容纳四个环境。新增环境已保留在独立窗口。");
                 return;
             }

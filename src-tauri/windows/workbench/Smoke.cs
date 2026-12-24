@@ -33,6 +33,27 @@ namespace AliasMode.Workbench {
             });
         }
 
+        static Process Launch(string flags) {
+            var bun = Environment.GetEnvironmentVariable("AM_TEST_BUN");
+            if (String.IsNullOrEmpty(bun))
+                return Process.Start(new ProcessStartInfo(Program.Runtime, flags) { UseShellExecute = false });
+            // Exercise the same Bun spawner as the desktop sidecar. Restrict this
+            // to the test runner's isolated data directory and pinned executable.
+            string code = "import {defaultSpawn} from './launcher.ts';" +
+                "console.log(defaultSpawn(Bun.argv[1],Bun.argv.slice(2),undefined,true).pid)";
+            string command = "-e \"" + code + "\" -- \"" + Program.Runtime + "\" --aliasmode-workbench-start-hidden " + flags;
+            using (var wrapper = Process.Start(new ProcessStartInfo(bun, command) {
+                UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
+            })) {
+                int pid;
+                Require(Int32.TryParse(wrapper.StandardOutput.ReadLine(), out pid), "Bun launch failed");
+                var process = Process.GetProcessById(pid);
+                Require(String.Equals(process.MainModule.FileName, Program.Runtime, StringComparison.OrdinalIgnoreCase),
+                    "Unexpected browser executable");
+                return process;
+            }
+        }
+
         static void CheckCancelledClose() {
             // A controlled stand-in for a Chromium beforeunload refusal. Do
             // not click through any real site's confirmation prompt.
@@ -95,18 +116,46 @@ namespace AliasMode.Workbench {
             throw new InvalidOperationException("Expected " + expected + " engines, found " + total + ", visible " + shown);
         }
 
-        static void ObserveLaunch(Process host, List<Process> engines) {
+        static void ObserveLaunch(Process host, List<Process> engines, string profiles) {
             var engine = engines.Last();
+            bool hidden = !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_BUN"));
+            bool surfaced = false;
             var firstShow = new Dictionary<IntPtr, uint>();
             var firstHide = new Dictionary<IntPtr, uint>();
             Native.WindowEvent observe = delegate(IntPtr unused, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time) {
                 if (obj != 0 || child != 0) return;
+                if (kind == 0x8002 && Native.GetParent(hwnd) == IntPtr.Zero && Native.GetWindow(hwnd, 4) == IntPtr.Zero) {
+                    var type = new System.Text.StringBuilder(128);
+                    Native.GetClassName(hwnd, type, type.Capacity);
+                    if (type.ToString() == "Chrome_WidgetWin_1") surfaced = true;
+                }
                 var records = kind == 0x8002 ? firstShow : firstHide;
                 if (!records.ContainsKey(hwnd)) records[hwnd] = time;
             };
             var hook = Native.SetWinEventHook(0x8002, 0x8003, IntPtr.Zero, observe, (uint)engine.Id, 0, 0);
             try {
+                Require(hook != IntPtr.Zero, "Cannot observe startup");
+                if (engines.Count == 1) {
+                    if (hidden) {
+                        var wait = Stopwatch.StartNew();
+                        Browser waiting = null;
+                        while (waiting == null && wait.ElapsedMilliseconds < 6000) {
+                            Pump(100);
+                            waiting = Browser.Find(Program.Runtime, profiles).SingleOrDefault(b => b.Pid == engine.Id);
+                        }
+                        Require(waiting != null, "No hidden top-level window to test");
+                        Pump(1000);
+                        Require(!surfaced && !Native.IsWindowVisible(waiting.Window) &&
+                            Native.GetParent(waiting.Window) == IntPtr.Zero, "Visible before delayed workbench registration");
+                        Console.WriteLine("PASS browser remains hidden for one second without a workbench");
+                    }
+                    for (int i = 0; i < 3; i++) host.StandardInput.WriteLine("open test" + i);
+                }
                 CheckDocked(host, engines, engines.Count);
+                if (hidden) {
+                    Require(!surfaced, "A standalone Chromium window became visible");
+                    Console.WriteLine("PASS hidden launch {0}, no standalone window show event", engines.Count);
+                }
                 EnumChildWindows(host.MainWindowHandle, delegate(IntPtr h, IntPtr unused) {
                     int pid;
                     Native.GetWindowThreadProcessId(h, out pid);
@@ -167,14 +216,17 @@ namespace AliasMode.Workbench {
                     Require(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant()
                         == RuntimePin.Sha256, "Unexpected AliasMode Chromium executable");
                 app = StartHost(profiles);
-                for (int i = 0; i < 3; i++) app.StandardInput.WriteLine("open test" + i);
+                var launchFlags = new Dictionary<int, string>();
                 for (int i = 0; i < 3; i++) {
                     string flags = "\"--user-data-dir=" + Path.Combine(profiles, "test" + i)
                         + "\" \"--aliasmode-window-label=" + new[] { "个人空间", "Studio", "研究笔记" }[i] + " · #" + (i+1) + " —\" --no-first-run --no-default-browser-check"
                         + " --disable-background-networking --disable-sync --disable-background-mode --disable-component-update --disable-extensions --log-level=3"
                         + " --proxy-server=http://127.0.0.1:1 \"--host-resolver-rules=MAP * ~NOTFOUND\" --window-size=830,590 about:blank";
-                    processes.Add(Process.Start(new ProcessStartInfo(Program.Runtime, flags) { UseShellExecute = false }));
-                    ObserveLaunch(app, processes);
+                    if (i == 0) flags = "--restore-last-session " + flags;
+                    var browser = Launch(flags);
+                    processes.Add(browser);
+                    launchFlags[browser.Id] = flags;
+                    ObserveLaunch(app, processes, profiles);
                     app.Refresh();
                     Require(app.MainWindowTitle.Contains("#1"), "Batch launch switched away from first profile");
                     app.StandardInput.WriteLine("ready test" + i);
@@ -293,7 +345,7 @@ namespace AliasMode.Workbench {
                 Require((Native.GetWindowLongW(windows[0].Window, -16) & 0x01000000) != 0, "Maximize state lost");
                 Require((Native.GetWindowLongW(windows[1].Window, -16) & 0x20000000) != 0, "Minimize state lost");
                 Console.WriteLine("PASS independent process exit, maximized and minimized state restoration");
-                var replacement = Process.Start(closing.StartInfo);
+                var replacement = Launch(launchFlags[closing.Id]);
                 processes.Add(replacement);
                 app.Dispose();
                 app = StartHost(profiles);
