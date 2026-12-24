@@ -15,7 +15,8 @@ $name = "aliasmode-workbench.exe"
 if ($Bundle) { $dest = "$tauri\binaries"; $name = "aliasmode-workbench-$Triple.exe" }
 $target = "winexe"
 $main = "Program"
-$parts = @("$PSScriptRoot\Browser.cs","$PSScriptRoot\Workbench.cs")
+$parts = @("$PSScriptRoot\Browser.cs","$PSScriptRoot\Workbench.cs","$PSScriptRoot\Managed.cs")
+$parts += "$PSScriptRoot\StripButton.cs"
 if ($Smoke) {
     $dest = "$tauri\target\workbench-test"
     $target = "exe"
@@ -28,6 +29,6 @@ $build = [IO.Directory]::CreateDirectory("$tauri\target\workbench-$main").FullNa
 $pin = "$build\RuntimePin.cs"
 $code = 'namespace AliasMode.Workbench { static class RuntimePin { public const string Directory = "chromium-' + $version + '-' + $release + '"; public const string Sha256 = "' + $hash + '"; } }'
 [IO.File]::WriteAllText($pin,$code)
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /optimize+ /codepage:65001 "/target:$target" "/main:AliasMode.Workbench.$main" "/win32manifest:$PSScriptRoot\Workbench.manifest" "/out:$dest\$name" /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll $pin @parts
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /optimize+ /codepage:65001 "/target:$target" "/main:AliasMode.Workbench.$main" "/win32icon:$tauri\icons\icon.ico" "/win32manifest:$PSScriptRoot\Workbench.manifest" "/out:$dest\$name" /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll $pin @parts
 if ($LASTEXITCODE -ne 0) { throw 'Workbench compilation failed' }
 Write-Output "$dest\$name"

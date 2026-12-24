@@ -4,12 +4,47 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Windows.Forms;
 
 namespace AliasMode.Workbench {
     internal static class Smoke {
+        [DllImport("user32")] static extern bool EnumChildWindows(IntPtr hwnd, Native.Visitor visit, IntPtr data);
+        [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+
+        static void CheckDocked(Process app, List<Process> engines, int expected) {
+            var wait = Stopwatch.StartNew();
+            int total = 0, shown = 0;
+            do {
+                Pump(100);
+                Require(!app.HasExited, "Managed workbench exited");
+                app.Refresh();
+                var host = app.MainWindowHandle;
+                if (host == IntPtr.Zero) continue;
+                var group = new HashSet<int>();
+                int visible = 0;
+                EnumChildWindows(host, delegate(IntPtr h, IntPtr unused) {
+                    int pid;
+                    Native.GetWindowThreadProcessId(h, out pid);
+                    if (Native.GetParent(h) == host && engines.Any(p => p.Id == pid)) {
+                        group.Add(pid);
+                        if (Native.IsWindowVisible(h)) visible++;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                total = group.Count; shown = visible;
+                if (group.Count == expected && visible == 1) return;
+            } while (wait.Elapsed.TotalSeconds < 12);
+            throw new InvalidOperationException("Expected " + expected + " engines, found " + total + ", visible " + shown);
+        }
+        static void Preview(Desk desk, string path) {
+            using (var image = new System.Drawing.Bitmap(desk.bar.Width, desk.bar.Height)) {
+                desk.bar.DrawToBitmap(image, desk.bar.ClientRectangle);
+                image.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
         static void Require(bool ok, string detail) {
             if (!ok) throw new InvalidOperationException(detail);
         }
@@ -26,8 +61,13 @@ namespace AliasMode.Workbench {
         static int Main(string[] args) {
             var processes = new List<Process>();
             Desk desk = null;
+            Process app = null;
             try {
                 Application.EnableVisualStyles();
+                if (args.Length == 2 && args[0] == "--test-pipe") {
+                    using (var context = new Managed(args[1], Console.In)) Application.Run(context);
+                    return 0;
+                }
                 Require(args.Length == 1 && Directory.Exists(args[0]), "Provide a test workspace");
                 string profiles = Path.Combine(Path.GetFullPath(args[0]), Guid.NewGuid().ToString("N"), "profiles");
                 Directory.CreateDirectory(profiles);
@@ -35,13 +75,33 @@ namespace AliasMode.Workbench {
                 using (var stream = File.OpenRead(Program.Runtime))
                     Require(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant()
                         == RuntimePin.Sha256, "Unexpected AliasMode Chromium executable");
+                app = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--test-pipe \"" + profiles + "\"") {
+                    UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true
+                });
                 for (int i = 0; i < 3; i++) {
+                    app.StandardInput.WriteLine("open test" + i);
                     string flags = "\"--user-data-dir=" + Path.Combine(profiles, "test" + i)
-                        + "\" \"--aliasmode-window-label=Test Profile " + i + " —\" --no-first-run --no-default-browser-check"
+                        + "\" \"--aliasmode-window-label=" + new[] { "个人空间", "Studio", "研究笔记" }[i] + " · #" + (i+1) + " —\" --no-first-run --no-default-browser-check"
                         + " --disable-background-networking --disable-sync --disable-background-mode --disable-component-update --disable-extensions --log-level=3"
                         + " --proxy-server=http://127.0.0.1:1 \"--host-resolver-rules=MAP * ~NOTFOUND\" --window-size=830,590 about:blank";
                     processes.Add(Process.Start(new ProcessStartInfo(Program.Runtime, flags) { UseShellExecute = false }));
+                    CheckDocked(app, processes, i + 1);
+                    app.StandardInput.WriteLine("ready test" + i);
                 }
+                Console.WriteLine("PASS automatic first open and two more opens in the same host");
+                Require(PostMessage(app.MainWindowHandle, 0x10, IntPtr.Zero, IntPtr.Zero), "Close host failed");
+                Pump(650);
+                Require(Browser.Find(Program.Runtime, profiles).Count == 3, "Restore after closing the managed host");
+                app.StandardInput.WriteLine("open test0");
+                app.StandardInput.WriteLine("open test1");
+                app.StandardInput.WriteLine("open test2");
+                app.StandardInput.WriteLine("cancel test2");
+                CheckDocked(app, processes, 2);
+                app.StandardInput.WriteLine("show test0 test1 test2");
+                CheckDocked(app, processes, 3);
+                app.StandardInput.Close();
+                Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit did not release workbench");
+                Console.WriteLine("PASS bulk open, cancellation, regroup, restore on manager exit");
                 var wait = Stopwatch.StartNew();
                 List<Browser> windows;
                 do {
@@ -57,6 +117,13 @@ namespace AliasMode.Workbench {
                 desk = new Desk(windows);
                 desk.Show();
                 Pump(500);
+                Preview(desk, Path.Combine(args[0], "workbench.png"));
+                int originalWidth = desk.Width;
+                desk.Width = 860;
+                Pump(170);
+                Preview(desk, Path.Combine(args[0], "compact.png"));
+                desk.Width = originalWidth;
+                Pump(170);
                 for (int i = 0; i < 3; i++) {
                     desk.SelectLayout(i, 1);
                     Pump(150);
@@ -78,6 +145,15 @@ namespace AliasMode.Workbench {
                 Pump(180);
                 Require(Bounds(windows[0]).Right <= Bounds(windows[1]).Left, "Resize overlap");
                 Console.WriteLine("PASS split, grid and resize");
+                desk.SelectLayout(1, 1);
+                desk.DetachActive();
+                Pump(200);
+                Require(Native.GetParent(windows[1].Window) == IntPtr.Zero && windows[0].Attached && windows[2].Attached,
+                    "Individual detach failed");
+                desk.Append(windows[1]);
+                Pump(200);
+                Require(windows[1].Attached && Native.GetParent(windows[1].Window) == desk.Handle, "Rejoin failed");
+                Console.WriteLine("PASS individual detach and rejoin");
                 desk.Close();
                 Pump(300);
                 for (int i = 0; i < 3; i++) {
@@ -92,6 +168,7 @@ namespace AliasMode.Workbench {
                 Native.ShowWindow(windows[0].Window, 3);
                 Native.ShowWindow(windows[1].Window, 6);
                 Pump(300);
+                Require((Native.GetWindowLongW(windows[1].Window, -16) & 0x20000000) != 0, "Test window did not minimize before attaching");
                 desk = new Desk(windows);
                 desk.Show();
                 Pump(350);
@@ -112,6 +189,10 @@ namespace AliasMode.Workbench {
                 Console.Error.WriteLine(ex);
                 return 1;
             } finally {
+                if (app != null && !app.HasExited) {
+                    app.StandardInput.Close();
+                    if (!app.WaitForExit(2500)) app.Kill();
+                }
                 if (desk != null && !desk.IsDisposed) desk.Close();
                 foreach (var p in processes) {
                     if (!p.HasExited) p.CloseMainWindow();

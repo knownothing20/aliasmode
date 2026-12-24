@@ -19,8 +19,13 @@ namespace AliasMode.Workbench {
             using (var guard = new Mutex(true, @"Local\AliasMode.Workbench.Windows", out first)) {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                if (!first) { MessageBox.Show("工作台已打开。请先还原现有窗口，再重新组合。"); return; }
+                if (!first) { MessageBox.Show("工作台已启动。请从单窗口版的环境列表点「打开」或「合并到工作台」。"); return; }
                 try {
+                    if (ids.Length == 1 && ids[0] == "--managed") {
+                        using (var context = new Managed(Path.Combine(Root, "profiles"), Console.In))
+                            Application.Run(context);
+                        return;
+                    }
                     var picked = Choose(ids);
                     if (picked != null) using (var form = new Desk(picked)) Application.Run(form);
                 } catch (Exception ex) { MessageBox.Show(ex.Message, "AliasMode · 工作台"); }
@@ -35,9 +40,8 @@ namespace AliasMode.Workbench {
                     IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle, HorizontalScrollbar = true };
                 var hint = new Label { Bounds = new Rectangle(20,15,452,52),
                     Text = "选择 1–4 个已打开的本地 Chromium 环境。\n每个环境请只保留一个窗口，可在窗口内打开多个网页。" };
-                var refresh = new Button { Text = "刷新", Bounds = new Rectangle(20,257,95,38) };
-                var ok = new Button { Text = "进入工作台", Bounds = new Rectangle(325,257,145,38),
-                    BackColor = Color.RoyalBlue, ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+                var refresh = new StripButton(Tool.Secondary, "刷新", 0) { Bounds = new Rectangle(20,257,95,38) };
+                var ok = new StripButton(Tool.Primary, "组合所选环境", 0) { Bounds = new Rectangle(325,257,145,38) };
                 f.Controls.AddRange(new Control[] { hint, list, refresh, ok });
                 Action scan = () => {
                     list.Items.Clear();
@@ -65,21 +69,27 @@ namespace AliasMode.Workbench {
 
     internal sealed class Desk : Form {
         private readonly List<Browser> items;
-        private readonly Panel bar = new Panel { Dock = DockStyle.Top, Height = 50, BackColor = Color.FromArgb(238,242,249) };
+        internal readonly Panel bar = new Panel { Dock = DockStyle.Top, Height = 52, BackColor = StripButton.Surface };
+        private readonly ToolTip tips = new ToolTip { InitialDelay = 380, ReshowDelay = 100 };
         private readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer { Interval = 600 };
         private int active = 0, mode = 1;
         private bool ready;
-        private readonly List<Button> tabs = new List<Button>();
-        private readonly List<Button> modes = new List<Button>();
-        private Button release;
+        private readonly List<StripButton> tabs = new List<StripButton>();
+        private readonly List<StripButton> modes = new List<StripButton>();
+        private StripButton detach, release;
 
         internal Desk(List<Browser> windows) {
             items = new List<Browser>(windows);
             Text = "AliasMode · 工作台";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             BackColor = Color.FromArgb(216,224,237);
             Font = new Font("Microsoft YaHei UI", 10);
-            MinimumSize = new Size(840,550);
-            Size = new Size(1280,820);
+            Rectangle screen = Screen.FromPoint(Cursor.Position).WorkingArea;
+            float scale;
+            using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) scale = graphics.DpiX / 96f;
+            MinimumSize = new Size(Math.Min(840, screen.Width), Math.Min(550, screen.Height));
+            Size = new Size(Math.Min((int)(1280*scale), (int)(screen.Width*0.94)),
+                            Math.Min((int)(820*scale), (int)(screen.Height*0.92)));
             StartPosition = FormStartPosition.CenterScreen;
             Controls.Add(bar);
             MakeTabs();
@@ -97,7 +107,7 @@ namespace AliasMode.Workbench {
                     MessageBox.Show(this, "部分窗口未还原，请再次点击还原。\n" + String.Join("\n", errors));
                 }
             };
-            FormClosed += delegate { watch.Dispose(); };
+            FormClosed += delegate { watch.Dispose(); tips.Dispose(); };
         }
 
         protected override void OnShown(EventArgs args) {
@@ -114,30 +124,70 @@ namespace AliasMode.Workbench {
             }
         }
 
-        private Button Add(string label, Action action) {
-            var button = new Button { Text = label, FlatStyle = FlatStyle.Flat, AutoEllipsis = true,
-                UseMnemonic = false, BackColor = Color.White, ForeColor = Color.FromArgb(30,45,67),
-                Cursor = Cursors.Hand, TabStop = false };
-            button.FlatAppearance.BorderSize = 0;
+        private StripButton Add(Tool tool, string label, Action action) {
+            var button = new StripButton(tool, label, tabs.Count + 1);
+            tips.SetToolTip(button, label);
             button.Click += delegate { action(); };
             bar.Controls.Add(button);
             return button;
         }
 
         private void MakeTabs() {
+            tips.RemoveAll();
             while (bar.Controls.Count > 0) bar.Controls[0].Dispose();
             modes.Clear();
             tabs.Clear();
             for (int i = 0; i < items.Count; i++) {
                 int index = i;
-                tabs.Add(Add(items[i].Label, () => SelectLayout(index, 1)));
+                tabs.Add(Add(Tool.Profile, items[i].Label, () => SelectLayout(index, 1)));
             }
-            modes.Add(Add("单窗", () => SelectLayout(active, 1)));
-            modes.Add(Add("双栏", () => SelectLayout(active, 2)));
-            modes.Add(Add("四格", () => SelectLayout(active, 4)));
+            modes.Add(Add(Tool.One, "单窗", () => SelectLayout(active, 1)));
+            modes.Add(Add(Tool.Two, "双栏", () => SelectLayout(active, 2)));
+            modes.Add(Add(Tool.Four, "四格", () => SelectLayout(active, 4)));
             modes[1].Enabled = items.Count > 1;
             modes[2].Enabled = items.Count > 2;
-            release = Add("还原窗口", Close);
+            detach = Add(Tool.Detach, "拆出当前", DetachActive);
+            release = Add(Tool.Release, "全部拆分", Close);
+        }
+
+        internal void DetachActive() {
+            if (!ready) return;
+            if (items.Count == 1) { Close(); return; }
+            try { items[active].Restore(); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
+            items.RemoveAt(active);
+            active = Math.Min(active, items.Count - 1);
+            mode = 1;
+            MakeTabs();
+            ArrangeSafely();
+        }
+
+        internal bool ActivateProfile(string id) {
+            int index = items.FindIndex(w => w.Id == id && w.Alive);
+            if (index < 0 || !ready) return false;
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            SelectLayout(index, 1);
+            return true;
+        }
+
+        internal void Append(Browser b) {
+            // Show() posts OnShown. A whole batch can arrive in the same timer
+            // tick, before that message runs. Queue those windows for OnShown.
+            if (items.Any(w => w.Id == b.Id && w.Alive)) { ActivateProfile(b.Id); return; }
+            if (items.Count >= 4) {
+                MessageBox.Show(this, "工作台最多容纳四个环境。新增环境已保留在独立窗口。");
+                return;
+            }
+            if (!ready) { items.Add(b); MakeTabs(); return; }
+            try { b.Attach(Handle); }
+            catch {
+                b.Restore();
+                throw;
+            }
+            items.Add(b);
+            MakeTabs();
+            ActivateProfile(b.Id);
         }
 
         internal void SelectLayout(int index, int layout) {
@@ -167,28 +217,34 @@ namespace AliasMode.Workbench {
             ArrangeSafely();
         }
 
-        private static void PaintChoice(Button b, bool selected) {
-            b.BackColor = selected ? Color.FromArgb(46,94,218) : Color.White;
-            b.ForeColor = selected ? Color.White : Color.FromArgb(30,45,67);
-        }
-
         private void Arrange() {
             if (!ready || WindowState == FormWindowState.Minimized) return;
+            float scale;
+            using (var g = CreateGraphics()) scale = g.DpiX / 96f;
+            scale = Math.Min(scale, ClientSize.Width / 730f);
+            bar.Height = (int)Math.Round(50 * scale);
             int width = ClientSize.Width, height = ClientSize.Height - bar.Height;
-            int unit = bar.Height, gap = Math.Max(3, unit / 10);
-            int slot = (width - 6 * unit - gap * 2) / items.Count;
+            int gap = (int)(8*scale), h = bar.Height - 2*gap;
+            int layoutWidth = (int)((width >= 1060*scale ? 76 : 40)*scale);
+            int actionWidth = (int)((width >= 880*scale ? 100 : 42)*scale);
+            int right = width - gap - 2*actionWidth;
+            int tools = right - 3*layoutWidth - gap;
+            int slot = Math.Min((int)(218*scale), (tools - gap*2) / items.Count);
+            Text = "AliasMode  ·  " + items[active].Label;
+            tips.SetToolTip(detach, "拆出当前环境  " + items[active].Label);
             for (int i = 0; i < modes.Count; i++) {
-                modes[i].SetBounds(width - 6 * unit + i * 13 * unit / 10, gap, 13 * unit / 10 - gap, unit - 2 * gap);
-                PaintChoice(modes[i], mode == (1 << i));
+                modes[i].SetBounds(tools + i*layoutWidth, gap, layoutWidth-2, h);
+                modes[i].Chosen = mode == (1 << i);
             }
-            release.SetBounds(width - 2 * unit, gap, 2 * unit - gap, unit - 2 * gap);
+            detach.SetBounds(right, gap, actionWidth, h);
+            release.SetBounds(right + actionWidth, gap, actionWidth, h);
             int columns = mode == 1 ? 1 : 2;
             int rows = mode == 4 ? 2 : 1;
             int start = mode == 4 ? 0 : active;
             for (int i = 0; i < items.Count; i++) {
-                tabs[i].SetBounds(gap + slot * i, gap, slot - gap, unit - 2 * gap);
+                tabs[i].SetBounds(gap + slot * i, gap, slot - gap/2, h);
                 int pos = (items.Count + i - start) % items.Count;
-                PaintChoice(tabs[i], pos < mode);
+                tabs[i].Chosen = i == active;
                 int x = pos % columns, y = pos / columns;
                 var area = pos < mode ? Rectangle.FromLTRB(x * width / columns, bar.Height + y * height / rows,
                     (x + 1) * width / columns - (x + 1 < columns ? 2 : 0),

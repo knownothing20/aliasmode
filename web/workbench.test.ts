@@ -1,9 +1,33 @@
 import { expect, test } from "bun:test";
-import { workbenchSelection } from "./workbench.ts";
+import { canDock, openInWorkbench, workbenchSelection } from "./workbench.ts";
 
 const open = ["a", "b", "c", "d", "e"].map((id) => ({
   id, running: true, engine: "chromium" as const, chromiumRuntime: "aliasmode" as const,
 }));
+
+test("start watching each eligible window before the actual dashboard open, including concurrent rows", async () => {
+  const events: string[] = [];
+  const send = async (action: string, id: string) => { events.push(action + id); };
+  await Promise.all(open.slice(0, 3).map(p => openInWorkbench(p.id, async (id) => {
+    events.push("launch" + id);
+    return { ok: true };
+  }, send)));
+  for (const id of ["a", "b", "c"]) {
+    expect(events.filter(e => e.endsWith(id))).toEqual(["open" + id, "launch" + id, "ready" + id]);
+  }
+  expect(canDock({ ...open[0]!, running: false })).toBe(true);
+  expect(canDock({ ...open[0]!, engine: "firefox" })).toBe(false);
+  expect(canDock(undefined)).toBe(false);
+});
+
+test("cancel pending workbench requests on failed or cancelled launches", async () => {
+  const seen: string[] = [];
+  const send = async (action: string) => { seen.push(action); };
+  await openInWorkbench("a", async () => ({ cancelled: true }), send);
+  await openInWorkbench("b", async () => ({ ok: false }), send);
+  await expect(openInWorkbench("c", async () => { throw new Error("blocked"); }, send)).rejects.toThrow("blocked");
+  expect(seen).toEqual(["open", "cancel", "open", "cancel", "open", "cancel"]);
+});
 
 test("group local profiles in dashboard order and pass only ids", () => {
   expect(workbenchSelection(new Set(["b", "a", "c"]), open.slice(0, 3), true)).toEqual(["a", "b", "c"]);

@@ -465,15 +465,24 @@ fn tile_places(count: i32, area_width: i32, area_height: i32) -> Vec<(i32, i32, 
         .collect()
 }
 
-// Fork addition: only the local dashboard can launch the fixed, bundled workbench.
+// Keep one private stdin stream for the lifetime of this desktop process. No
+// listening port or shared command file, even when several rows open together.
+#[derive(Default)]
+struct Workbench(std::sync::Mutex<Option<std::process::Child>>);
+
 #[tauri::command]
 fn open_workbench(
     window: tauri::WebviewWindow,
     origin: tauri::State<'_, CredentialOrigin>,
+    workbench: tauri::State<'_, Workbench>,
     profiles: Vec<String>,
+    action: Option<String>,
 ) -> Result<(), String> {
+    use std::io::Write;
     credentials::authorize(&window, &origin)?;
+    let verb = action.as_deref().unwrap_or("show");
     if !cfg!(windows)
+        || !matches!(verb, "open" | "cancel" | "show" | "ready")
         || !(1..=4).contains(&profiles.len())
         || profiles.iter().any(|id| {
             id.is_empty()
@@ -489,11 +498,32 @@ fn open_workbench(
     let host = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("aliasmode-workbench.exe");
-    std::process::Command::new(host)
-        .args(profiles)
-        .spawn()
-        .map_err(|e| format!("Cannot open workbench: {e}"))?;
-    Ok(())
+    let mut child = workbench.0.lock().map_err(|_| "Workbench is busy")?;
+    if let Some(process) = child.as_mut() {
+        if process.try_wait().map_err(|e| e.to_string())?.is_some() {
+            *child = None;
+        }
+    }
+    if child.is_none() {
+        if verb == "cancel" {
+            return Ok(());
+        }
+        *child = Some(
+            std::process::Command::new(host)
+                .arg("--managed")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Cannot open workbench: {e}"))?,
+        );
+    }
+    let stream = child
+        .as_mut()
+        .and_then(|p| p.stdin.as_mut())
+        .ok_or("Workbench disconnected")?;
+    let line = format!("{} {}\n", verb, profiles.join(" "));
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("Workbench disconnected: {e}"))
 }
 
 #[tauri::command]
@@ -772,6 +802,7 @@ pub fn run() {
     let import_request = parse_cloakpit_import_args(std::env::args_os().skip(1));
     let app = tauri::Builder::default()
         .manage(RevealRequested::default())
+        .manage(Workbench::default())
         .manage(releases::UpdateCoordinator::default())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if background_requested(argv) {

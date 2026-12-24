@@ -171,7 +171,10 @@ namespace AliasMode.Workbench {
                     || !Native.SetWindowPlacement(Window, ref before)) throw new Win32Exception();
                 Attached = false;
             } finally {
-                if (!Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 4);
+                // Chromium can process a queued focus change during detachment.
+                // Restore a previously minimized browser without activating it.
+                if (before.Show == 2) Native.ShowWindow(Window, 7);
+                else if (!Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 4);
             }
         }
     }

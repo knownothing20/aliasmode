@@ -1,4 +1,9 @@
 {
+  "Window mode": "開啟方式",
+  "Group windows": "組合開啟",
+  "Separate windows": "獨立開啟",
+  "Open in separate windows": "新開啟的環境各用一個視窗",
+  "Open up to four local AliasMode Chromium profiles as tabs": "按「開啟」自動合併為分頁，支援最多四個本機 AliasMode Chromium 環境",
   "Group in workbench": "合併到工作台",
   "language.label": "語言",
   "language.nativeName": "繁體中文",

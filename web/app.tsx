@@ -1,5 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
-import { workbenchSelection } from "./workbench.ts";
+import { canDock, openInWorkbench, workbenchSelection } from "./workbench.ts";
 // Bun 1.2.21 bundles a named `Fragment` import next to `<>` into an undefined `FragmentN` (blank page in
 // the installed app), so the keyed fragment uses another name.
 import { type CSSProperties, Fragment as KeyedFragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1866,8 +1866,13 @@ function App() {
   // The invitation to the Telegram group, once the workspace is on screen.
   const telegram = telegramGroup(language);
   const telegramPrompt = useTelegramPrompt(!!appMode && workspaceReady && !restartRequired && loaded, telegram.key);
+  const localDesktop = appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke();
+  const [singleWindow, setSingleWindow] = useState(() => readPref("am-single-window") !== "off");
   const openCountedProfile = async (id: string) => {
-    const result = await openProfile(id);
+    const result = localDesktop && singleWindow && canDock(profiles.find((p) => p.id === id))
+      ? await openInWorkbench(id, openProfile, (action, profileId) =>
+        desktopInvoke()!("open_workbench", { profiles: [profileId], action }))
+      : await openProfile(id);
     if (result?.ok !== false) supportPrompt.note({ kind: "open" });
     return result;
   };
@@ -3199,8 +3204,7 @@ function App() {
   const selectedRunning = profiles.some((profile) => profile.running && selected.has(profile.id));
   const selectedOpen = profiles.filter((profile) => profile.running && selected.has(profile.id));
   // Windows workbench in this fork only accepts the local, pinned Chromium engine.
-  const workbenchIds = workbenchSelection(selected, selectedOpen,
-    appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke());
+  const workbenchIds = workbenchSelection(selected, selectedOpen, localDesktop);
   const syncMissed = sync?.followers.filter((item) => item.missed > 0) ?? [];
   const nameOf = (id: string) => profiles.find((profile) => profile.id === id)?.name || id;
   const editableDefaultGroups = groupExtensionDefaults.filter((item) => item.permission === "edit");
@@ -4260,7 +4264,16 @@ function App() {
     await Promise.all(settled);
     if (issues.length > 0) setActionErr(issues.join("; "));
   };
-  const openSelected = () => bulkRun(openCountedProfile, (p) => !p.running && !p.mobilePersona && !busy[p.id], "opening");
+  const openSelected = async () => {
+    if (localDesktop && singleWindow) {
+      const running = selectedOpen.filter(canDock).map(p => p.id);
+      if (running.length > 0 && running.length <= 4) {
+        try { await desktopInvoke()!("open_workbench", { profiles: running }); }
+        catch (error) { setActionErr(String(error)); return; }
+      }
+    }
+    await bulkRun(openCountedProfile, (p) => !p.running && !p.mobilePersona && !busy[p.id], "opening");
+  };
   const closeSelected = () => bulkRun(closeProfile, (p) => p.running && busy[p.id]?.kind !== "closing", "closing");
   // Saves the preset's settings on each selected profile through the same editor as the Edit dialog.
   const applyPresetToSelected = async () => {
@@ -4965,6 +4978,22 @@ function App() {
         </>}
         <div className="headactions">
           {view === "profiles" && <>
+          {localDesktop && (
+            <div className="segmented window-mode" role="group" aria-label={t("Window mode")}>
+              {[true, false].map((grouped) => (
+                <button key={String(grouped)} type="button" aria-pressed={singleWindow === grouped}
+                  className={singleWindow === grouped ? "active" : ""}
+                  title={grouped ? t("Open up to four local AliasMode Chromium profiles as tabs") : t("Open in separate windows")}
+                  onClick={() => {
+                    setSingleWindow(grouped);
+                    writePref("am-single-window", grouped ? "on" : "off");
+                  }}>
+                  <Icon name={grouped ? "columns" : "copy"} className="sm" />
+                  {grouped ? t("Group windows") : t("Separate windows")}
+                </button>
+              ))}
+            </div>
+          )}
           {/* Health snapshots are pushed by automation workers through the hub, so
               in Local mode this list is always empty (see ui.ts: the local roster
               returns healthSources: []). Show the control only when something

@@ -1,4 +1,9 @@
 {
+  "Window mode": "Режим окна",
+  "Group windows": "Вместе",
+  "Separate windows": "Отдельно",
+  "Open in separate windows": "Открывать в отдельных окнах",
+  "Open up to four local AliasMode Chromium profiles as tabs": "Открывать до четырёх локальных профилей AliasMode Chromium во вкладках",
   "Group in workbench": "Собрать в рабочем окне",
   "language.label": "Язык",
   "language.nativeName": "Русский",

@@ -1443,6 +1443,12 @@ p.ext-proxy-warn.ext-proxy-warn { display: flex; align-items: flex-start; gap: 6
 .segmented button .icon { color: currentColor; }
 .segmented button:hover:not(.active) { color: var(--ink-soft); }
 .segmented button.active { color: var(--ink); background: var(--surface); box-shadow: 0 0 0 1px var(--line), var(--sh-xs); }
+.pagehead .window-mode { align-self: center; flex-shrink: 0; background: var(--bg); }
+.window-mode button.active { color: var(--accent-ink); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent-line); }
+@media (max-width: 1110px) {
+  .window-mode button { padding: 0 7px; }
+  .window-mode button .icon { display: none; }
+}
 
 /* Chosen files, each removable — a comma-joined string gave no way to drop one. */
 .filelist { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
