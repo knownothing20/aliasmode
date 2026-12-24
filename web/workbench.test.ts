@@ -1,6 +1,24 @@
 import { expect, test } from "bun:test";
 import { canDock, openInWorkbench, workbenchSelection } from "./workbench.ts";
 
+test("Tauri registers and permits open_workbench only for the loopback dashboard", async () => {
+  const rust = await Bun.file(new URL("../src-tauri/src/lib.rs", import.meta.url)).text();
+  const source = await Bun.file(new URL("../src-tauri/permissions/window.toml", import.meta.url)).text();
+  const { permission: permissions } = Bun.TOML.parse(source) as {
+    permission: Array<{ identifier: string; commands: { allow: string[] } }>;
+  };
+  const grants = permissions.filter(p => p.commands.allow.includes("open_workbench"));
+  expect(grants).toHaveLength(1);
+  expect(grants[0]!.commands.allow).toEqual(["open_workbench"]);
+  expect(rust.match(/generate_handler!\[([\s\S]*?)\]/)?.[1]).toMatch(/\bopen_workbench\b/);
+  const grantsForWindow = rust.match(/CapabilityBuilder::new\([\s\S]*?(?=,\s*\))/g) ?? [];
+  const allowed = grantsForWindow.filter(block => block.includes('.permission("' + grants[0]!.identifier + '")'));
+  expect(allowed).toHaveLength(1);
+  expect(allowed[0]).toContain('.window("main")');
+  expect(allowed[0]).toContain('.remote(format!("{origin}/*"))');
+  expect(rust).toContain('let origin = format!("http://127.0.0.1:{port}")');
+});
+
 const open = ["a", "b", "c", "d", "e"].map((id) => ({
   id, running: true, engine: "chromium" as const, chromiumRuntime: "aliasmode" as const,
 }));

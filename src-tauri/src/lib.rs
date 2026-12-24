@@ -995,6 +995,7 @@ pub fn run() {
                     .permission("allow-script-capability")
                     .permission("allow-update-bridge")
                     .permission("allow-raise-window")
+                    .permission("allow-open-workbench")
                     .permission("allow-close-to-tray")
                     .permission("allow-storage-picker"),
             ) {
