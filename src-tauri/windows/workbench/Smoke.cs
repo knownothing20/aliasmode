@@ -98,7 +98,7 @@ namespace AliasMode.Workbench {
             Console.WriteLine("PASS cancelled close remains visible, no forced retry, detached browser untouched");
         }
 
-        static void CheckDocked(Process app, List<Process> engines, int expected) {
+        static void CheckDocked(Process app, List<Process> engines, int expected, bool staged = false) {
             var wait = Stopwatch.StartNew();
             int total = 0, shown = 0;
             do {
@@ -106,6 +106,24 @@ namespace AliasMode.Workbench {
                 Require(!app.HasExited, "Managed workbench exited");
                 app.Refresh();
                 var host = app.MainWindowHandle;
+                if (staged) {
+                    Require(host == IntPtr.Zero, "Workbench revealed an incomplete group");
+                    IntPtr candidate = IntPtr.Zero;
+                    Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
+                        int pid;
+                        Native.GetWindowThreadProcessId(h, out pid);
+                        if (pid == app.Id && !Native.IsWindowVisible(h)) {
+                            EnumChildWindows(h, delegate(IntPtr c, IntPtr ignored) {
+                                int childPid;
+                                Native.GetWindowThreadProcessId(c, out childPid);
+                                if (engines.Any(p => p.Id == childPid)) candidate = h;
+                                return candidate == IntPtr.Zero;
+                            }, IntPtr.Zero);
+                        }
+                        return candidate == IntPtr.Zero;
+                    }, IntPtr.Zero);
+                    host = candidate;
+                }
                 if (host == IntPtr.Zero) continue;
                 var group = new HashSet<int>();
                 int visible = 0, excluded = 0;
@@ -120,7 +138,7 @@ namespace AliasMode.Workbench {
                     return true;
                 }, IntPtr.Zero);
                 total = group.Count; shown = visible;
-                if (group.Count == expected && visible == 1 && excluded == expected) return;
+                if (group.Count == expected && visible == (staged ? 0 : 1) && excluded == expected) return;
             } while (wait.Elapsed.TotalSeconds < 12);
             throw new InvalidOperationException("Expected " + expected + " engines, found " + total + ", visible " + shown);
         }
@@ -152,20 +170,30 @@ namespace AliasMode.Workbench {
                 if (engines.Count == 1) {
                     if (hidden) {
                         var wait = Stopwatch.StartNew();
-                        Browser waiting = null;
-                        while (waiting == null && wait.ElapsedMilliseconds < 6000) {
-                            Pump(100);
-                            waiting = Browser.Find(Program.Runtime, profiles).SingleOrDefault(b => b.Pid == engine.Id);
+                        Browser.Engine starting = null;
+                        while (starting == null && wait.ElapsedMilliseconds < 6000) {
+                            starting = Browser.Discover(Program.Runtime, profiles).SingleOrDefault(e => e.Pid == engine.Id);
+                            if (starting == null) Pump(25);
                         }
-                        Require(waiting != null, "No hidden top-level window to test");
-                        Pump(1000);
-                        Require(!surfaced && !Native.IsWindowVisible(waiting.Window) &&
-                            Native.GetParent(waiting.Window) == IntPtr.Zero, "Visible before delayed workbench registration");
-                        Console.WriteLine("PASS browser remains hidden for one second without a workbench");
+                        Require(starting != null && starting.StartHidden, "Hidden engine not found in time");
+                        Browser waiting = null;
+                        using (var guard = new Browser.StartupGuard(starting)) {
+                            while (waiting == null && wait.ElapsedMilliseconds < 6000) {
+                                Pump(25);
+                                waiting = Browser.WindowsFor(new[] { starting }).SingleOrDefault();
+                            }
+                            Require(waiting != null, "No hidden top-level window to test");
+                            Pump(1000);
+                            Require(ExcludedFromTaskbar(waiting.Window), "Startup window was eligible for the taskbar");
+                            Require(!surfaced && !Native.IsWindowVisible(waiting.Window) &&
+                                Native.GetParent(waiting.Window) == IntPtr.Zero, "Visible before delayed workbench registration");
+                        }
+                        Require(!ExcludedFromTaskbar(waiting.Window), "Cancelled startup did not release the taskbar guard");
+                        Console.WriteLine("PASS pre-dock taskbar exclusion for one second and cancellation cleanup");
                     }
-                    for (int i = 0; i < 3; i++) host.StandardInput.WriteLine("open test" + i);
+                    host.StandardInput.WriteLine("open test0 test1 test2");
                 }
-                CheckDocked(host, engines, engines.Count);
+                CheckDocked(host, engines, engines.Count, true);
                 if (hidden) {
                     Require(!surfaced, "A standalone Chromium window became visible");
                     Console.WriteLine("PASS hidden launch {0}, no standalone window show event", engines.Count);
@@ -241,20 +269,30 @@ namespace AliasMode.Workbench {
                     processes.Add(browser);
                     launchFlags[browser.Id] = flags;
                     ObserveLaunch(app, processes, profiles);
-                    app.Refresh();
-                    Require(app.MainWindowTitle.Contains("#1"), "Batch launch switched away from first profile");
                     app.StandardInput.WriteLine("ready test" + i);
                 }
-                Console.WriteLine("PASS batch opens in one host without switching profiles");
+                CheckDocked(app, processes, 3);
+                app.Refresh();
+                Require(app.MainWindowTitle.Contains("#1"), "Batch launch switched away from first profile");
+                Console.WriteLine("PASS hidden staging until all three ready, then one visible host");
                 app.StandardInput.Close();
                 Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit failed");
                 Require(Browser.Find(Program.Runtime, profiles).Count == 3, "Manager exit should restore windows");
                 app.Dispose();
                 app = StartHost(profiles);
-                app.StandardInput.WriteLine("open test0");
-                app.StandardInput.WriteLine("open test1");
-                app.StandardInput.WriteLine("open test2");
+                app.StandardInput.WriteLine("open test0 test1 test2");
+                CheckDocked(app, processes, 3, true);
+                app.StandardInput.Close();
+                Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit while staging failed");
+                var released = Browser.Find(Program.Runtime, profiles);
+                Require(released.Count == 3 && released.All(b => Native.IsWindowVisible(b.Window)
+                    && !ExcludedFromTaskbar(b.Window)), "Staged browser stayed hidden after shutdown");
+                Console.WriteLine("PASS shutdown during staged startup restores all three windows");
+                app.Dispose();
+                app = StartHost(profiles);
+                app.StandardInput.WriteLine("open test0 test1 test2");
                 app.StandardInput.WriteLine("cancel test2");
+                app.StandardInput.WriteLine("ready test0 test1");
                 CheckDocked(app, processes, 2);
                 app.StandardInput.WriteLine("show test0 test1 test2");
                 CheckDocked(app, processes, 3);

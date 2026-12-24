@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { canDock, openInWorkbench, workbenchSelection } from "./workbench.ts";
+import { canDock, openInWorkbench, runWorkbenchBatch, workbenchSelection } from "./workbench.ts";
 
 test("Tauri registers and permits open_workbench only for the loopback dashboard", async () => {
   const rust = await Bun.file(new URL("../src-tauri/src/lib.rs", import.meta.url)).text();
@@ -36,6 +36,29 @@ test("start watching each eligible window before the actual dashboard open, incl
   expect(canDock({ ...open[0]!, running: false })).toBe(true);
   expect(canDock({ ...open[0]!, engine: "firefox" })).toBe(false);
   expect(canDock(undefined)).toBe(false);
+});
+
+test("register once, warm up, then finish each grouped launch before starting the next", async () => {
+  const events: string[] = [];
+  const send = async (action: string, id: string) => { events.push(action + id); };
+  await runWorkbenchBatch(["a", "b", "c"],
+    async ids => { events.push("register:" + ids.join("")); },
+    async id => {
+      await openInWorkbench(id, async () => {
+        events.push("start" + id);
+        await Promise.resolve();
+        return { cancelled: id === "b" };
+      }, send, true);
+    },
+    async ms => { expect(ms).toBeGreaterThan(0); events.push("warm"); });
+  expect(events).toEqual(["register:abc", "warm", "starta", "readya", "startb", "cancelb", "startc", "readyc"]);
+});
+
+test("do not launch a hidden browser if batch registration fails", async () => {
+  const calls: string[] = [];
+  await expect(runWorkbenchBatch(["a", "b"], async () => { throw new Error("unavailable"); },
+    async id => { calls.push(id); })).rejects.toThrow("unavailable");
+  expect(calls).toEqual([]);
 });
 
 test("cancel pending workbench requests on failed or cancelled launches", async () => {

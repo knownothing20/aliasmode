@@ -1,5 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
-import { canDock, openInWorkbench, workbenchSelection } from "./workbench.ts";
+import { canDock, openInWorkbench, runWorkbenchBatch, workbenchSelection } from "./workbench.ts";
 // Bun 1.2.21 bundles a named `Fragment` import next to `<>` into an undefined `FragmentN` (blank page in
 // the installed app), so the keyed fragment uses another name.
 import { type CSSProperties, Fragment as KeyedFragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1869,10 +1869,10 @@ function App() {
   const telegramPrompt = useTelegramPrompt(!!appMode && workspaceReady && !restartRequired && loaded, telegram.key);
   const localDesktop = appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke();
   const [singleWindow, setSingleWindow] = useState(() => readPref("am-single-window") !== "off");
-  const openCountedProfile = async (id: string) => {
+  const openCountedProfile = async (id: string, registered = false) => {
     const result = localDesktop && singleWindow && canDock(profiles.find((p) => p.id === id))
       ? await openInWorkbench(id, openWorkbenchProfile, (action, profileId) =>
-        desktopInvoke()!("open_workbench", { profiles: [profileId], action }))
+        desktopInvoke()!("open_workbench", { profiles: [profileId], action }), registered)
       : await openProfile(id);
     if (result?.ok !== false) supportPrompt.note({ kind: "open" });
     return result;
@@ -4240,18 +4240,20 @@ function App() {
   };
 
   // ---- Bulk open / close (bounded concurrency) ----
-  const bulkRun = async (op: (id: string) => Promise<any>, pick: (p: UiProfile) => boolean, kind: "opening" | "closing") => {
+  const bulkRun = async (op: (id: string, registered?: boolean) => Promise<any>, pick: (p: UiProfile) => boolean, kind: "opening" | "closing") => {
     const ids = [...selected].filter((id) => { const p = profiles.find((x) => x.id === id); return p && pick(p); });
     if (!ids.length) return;
     setActionErr(null);
     const actions = new Map(ids.map((id) => [id, beginRow(id, kind)]));
     const issues: string[] = [];
     const settled: Promise<void>[] = [];
-    await runPool(ids, 4, async (id) => {
-      // Cancelled in the list before its turn came.
-      if (rowActions.current.get(id) !== actions.get(id)) return;
+    const run = async (id: string, registered = false) => {
       try {
-        const r = await op(id);
+        if (rowActions.current.get(id) !== actions.get(id)) {
+          if (registered) await desktopInvoke()!("open_workbench", { profiles: [id], action: "cancel" });
+          return;
+        }
+        const r = await op(id, registered);
         if (r?.cancelled) return;
         if (r?.ok === false) issues.push(`${id}: ${r.error || "action failed"}`);
         else if (r?.warning) issues.push(`${id}: ${actionWarning(r)}`);
@@ -4261,7 +4263,21 @@ function App() {
         // Each row is ready again as soon as its own browser is, not when the whole batch ends.
         settled.push(load().finally(() => endRow(id, actions.get(id)!)));
       }
-    });
+    };
+    const grouped = kind === "opening" && localDesktop && singleWindow
+      ? ids.filter(id => canDock(profiles.find(p => p.id === id))).slice(0, 4) : [];
+    if (grouped.length > 1) {
+      try {
+        await runWorkbenchBatch(grouped, profiles => desktopInvoke()!("open_workbench", { profiles, action: "open" }),
+          id => run(id, true));
+      } catch (error) {
+        issues.push(String(error));
+        for (const id of grouped) endRow(id, actions.get(id)!);
+      }
+      await runPool(ids.filter(id => !grouped.includes(id)), 4, run);
+    } else {
+      await runPool(ids, 4, run);
+    }
     await Promise.all(settled);
     if (issues.length > 0) setActionErr(issues.join("; "));
   };

@@ -17,10 +17,13 @@ namespace AliasMode.Workbench {
         private readonly Dictionary<string, DateTime> pending = new Dictionary<string, DateTime>();
         private readonly HashSet<string> starting = new HashSet<string>();
         private readonly HashSet<string> background = new HashSet<string>();
+        private readonly HashSet<string> batchIds = new HashSet<string>();
+        private DateTime batchDeadline, revealAfter;
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 45 };
         private DateTime fastUntil;
         private Task<List<Browser.Engine>> scan;
         private List<Browser.Engine> engines = new List<Browser.Engine>();
+        private readonly Dictionary<int, Browser.StartupGuard> guards = new Dictionary<int, Browser.StartupGuard>();
         private DateTime nextScan;
         private Desk desk;
         private volatile bool ended;
@@ -40,6 +43,10 @@ namespace AliasMode.Workbench {
         }
 
         private void Request(string verb, string id) {
+            if (batchIds.Contains(id)) {
+                batchDeadline = DateTime.UtcNow.AddSeconds(20);
+                revealAfter = DateTime.UtcNow.AddMilliseconds(250);
+            }
             if (verb == "cancel") {
                 pending.Remove(id);
                 starting.Remove(id);
@@ -75,11 +82,50 @@ namespace AliasMode.Workbench {
             starting.Clear();
             pending.Clear();
             background.Clear();
+            batchIds.Clear();
+            ClearGuards();
+        }
+
+        private void ClearGuards() {
+            foreach (var guard in guards.Values) guard.Dispose();
+            guards.Clear();
+        }
+
+        private void WatchStartingWindows() {
+            var wanted = engines.Where(e => e.StartHidden && pending.ContainsKey(e.Id)).ToArray();
+            foreach (var pid in guards.Keys.ToArray()) {
+                if (wanted.Any(e => guards[pid].Current(e))) continue;
+                guards[pid].Dispose();
+                guards.Remove(pid);
+            }
+            foreach (var e in wanted)
+                if (!guards.ContainsKey(e.Pid)) guards.Add(e.Pid, new Browser.StartupGuard(e));
+        }
+
+        private void TakeGuard(Browser browser) {
+            Browser.StartupGuard guard;
+            if (!guards.TryGetValue(browser.Pid, out guard)) return;
+            guard.Transfer(browser);
+            guard.Dispose();
+            guards.Remove(browser.Pid);
+        }
+
+        private void RevealBatch() {
+            if (batchIds.Count == 0) return;
+            var now = DateTime.UtcNow;
+            if (now < batchDeadline && (now < revealAfter ||
+                batchIds.Any(id => pending.ContainsKey(id) || starting.Contains(id)))) return;
+            batchIds.Clear();
+            if (desk != null && !desk.Visible) {
+                desk.CheckWindows();
+                if (desk != null) desk.Show();
+            }
         }
 
         private void Tick() {
             if (ended) {
                 timer.Stop();
+                ClearGuards();
                 if (desk != null) desk.ReleaseAll();
                 if (desk == null) ExitThread();
                 else desk.FormClosed += delegate { ExitThread(); };
@@ -88,13 +134,17 @@ namespace AliasMode.Workbench {
             string command;
             while (commands.TryDequeue(out command)) {
                 string[] fields = command.Split(' ');
+                if (desk == null && fields[0] == "open" && fields.Length > 2)
+                    batchIds.UnionWith(fields.Skip(1));
                 foreach (string id in fields.Skip(1)) Request(fields[0], id);
             }
+            RevealBatch();
             // Use a short interval only while a launch is expected. Never
             // overlap WMI scans or keep polling for windows when idle.
             int interval = pending.Count == 0 ? 45 : DateTime.UtcNow < fastUntil ? 15 : 120;
             if (timer.Interval != interval) timer.Interval = interval;
             if (pending.Count == 0) {
+                ClearGuards();
                 engines.Clear();
                 if (scan != null && scan.IsCompleted) {
                     if (scan.IsFaulted) System.Diagnostics.Debug.WriteLine(scan.Exception);
@@ -112,6 +162,7 @@ namespace AliasMode.Workbench {
                     nextScan = DateTime.UtcNow.AddMilliseconds(interval == 15 ? 85 : 300);
                     scan = Task.Run(() => Browser.Discover(Program.Runtime, profiles));
                 }
+                WatchStartingWindows();
                 var found = Browser.WindowsFor(engines.Where(e => pending.ContainsKey(e.Id)));
                 if (desk == null) {
                     // Suppress every ready sibling before constructing the first
@@ -120,8 +171,10 @@ namespace AliasMode.Workbench {
                     var batch = pending.Keys.Select(id => found.Where(b => b.Id == id && b.Alive).ToArray())
                         .Where(matches => matches.Length == 1).Take(4).Select(matches => matches[0]).ToList();
                     if (batch.Count > 0) {
+                        foreach (var b in batch) TakeGuard(b);
                         foreach (var b in batch) pending.Remove(b.Id);
                         background.UnionWith(pending.Keys);
+                        revealAfter = DateTime.UtcNow.AddMilliseconds(250);
                         OpenDesk(batch);
                     }
                 }
@@ -129,6 +182,7 @@ namespace AliasMode.Workbench {
                     if (!pending.ContainsKey(id)) continue;
                     var matches = found.Where(b => b.Id == id && b.Alive).ToArray();
                     if (matches.Length == 1) {
+                        TakeGuard(matches[0]);
                         pending.Remove(id);
                         bool activate = !background.Remove(id);
                         // The first ready browser wins. A later sibling in
@@ -136,6 +190,7 @@ namespace AliasMode.Workbench {
                         background.UnionWith(pending.Keys);
                         try { desk.Append(matches[0], activate); }
                         catch { matches[0].RevealIfUndocked(); throw; }
+                        revealAfter = DateTime.UtcNow.AddMilliseconds(250);
                     } else if (pending[id] <= DateTime.UtcNow) {
                         foreach (var b in matches) b.RevealIfUndocked();
                         pending.Remove(id);
@@ -146,6 +201,7 @@ namespace AliasMode.Workbench {
                 }
             } catch (Exception ex) {
                 ForgetPending();
+                if (desk != null && !desk.Visible) desk.Show();
                 MessageBox.Show(ex.Message, "AliasMode · 单窗口");
             }
         }
@@ -159,7 +215,8 @@ namespace AliasMode.Workbench {
                     desk = null;
                     ForgetPending();
                 };
-                desk.Show();
+                if (batchIds.Count > 0) desk.Stage();
+                else desk.Show();
             } catch (Exception failure) {
                 desk = null;
                 var errors = new List<Exception> { failure };
@@ -175,7 +232,7 @@ namespace AliasMode.Workbench {
         }
 
         protected override void Dispose(bool disposing) {
-            if (disposing) timer.Dispose();
+            if (disposing) { ClearGuards(); timer.Dispose(); }
             base.Dispose(disposing);
         }
     }

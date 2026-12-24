@@ -141,6 +141,73 @@ namespace AliasMode.Workbench {
             internal bool StartHidden;
         }
 
+        // Only watch an explicitly requested, verified Chromium process while
+        // it is starting. Its native window exists before it has a title.
+        internal sealed class StartupGuard : IDisposable {
+            private readonly Engine engine;
+            private readonly Native.WindowEvent created;
+            private readonly IntPtr hook;
+            private readonly Dictionary<IntPtr, int> saved = new Dictionary<IntPtr, int>();
+            private const int TaskBits = Native.AppWindow | Native.ToolWindow;
+            private bool disposed;
+
+            internal StartupGuard(Engine engine) {
+                this.engine = engine;
+                created = OnCreate;
+                hook = Native.SetWinEventHook(0x8000, 0x8000, IntPtr.Zero, created, (uint)engine.Pid, 0, 0);
+                // The initial scan can finish after the first creation event.
+                Native.EnumWindows(delegate(IntPtr h, IntPtr unused) { Guard(h); return true; }, IntPtr.Zero);
+            }
+
+            private void OnCreate(IntPtr handle, uint kind, IntPtr h, int obj, int child, uint thread, uint time) {
+                if (!disposed && obj == 0 && child == 0) Guard(h);
+            }
+
+            private bool Matches(IntPtr h) {
+                int pid;
+                if (Native.GetWindowThreadProcessId(h, out pid) == 0 || pid != engine.Pid ||
+                    Native.GetParent(h) != IntPtr.Zero || Native.GetWindow(h, 4) != IntPtr.Zero) return false;
+                var name = new StringBuilder(80);
+                Native.GetClassName(h, name, name.Capacity);
+                return name.ToString() == "Chrome_WidgetWin_1" && Started(pid) == engine.Started;
+            }
+
+            private void Guard(IntPtr h) {
+                if (saved.ContainsKey(h) || !Matches(h) || Native.IsWindowVisible(h)) return;
+                int previous = Native.GetWindowLongW(h, ExIndex);
+                try {
+                    Native.Style(h, ExIndex, (previous & ~TaskBits) | Native.ToolWindow);
+                    saved[h] = previous & TaskBits;
+                } catch (Win32Exception) { /* A transient window can disappear during creation. */ }
+            }
+
+            internal bool Current(Engine e) {
+                return engine.Pid == e.Pid && engine.Started == e.Started && engine.Id == e.Id;
+            }
+
+            internal void Transfer(Browser b) {
+                int bits;
+                if (b.Pid == engine.Pid && saved.TryGetValue(b.Window, out bits)) {
+                    b.initialTaskBits = bits;
+                    saved.Remove(b.Window);
+                }
+            }
+
+            public void Dispose() {
+                disposed = true;
+                if (hook != IntPtr.Zero) Native.UnhookWinEvent(hook);
+                foreach (var pair in saved) {
+                    if (!Matches(pair.Key)) continue;
+                    try {
+                        Native.Style(pair.Key, ExIndex, (Native.GetWindowLongW(pair.Key, ExIndex) & ~TaskBits) | pair.Value);
+                    } catch (Win32Exception) { /* Window already closing. */ }
+                }
+                saved.Clear();
+            }
+        }
+
+        private int? initialTaskBits;
+
         private static long Started(int pid) {
             // Check for PID reuse without enumerating the process list on the
             // UI thread. Query-only access, restricted to a discovered engine.
@@ -219,8 +286,16 @@ namespace AliasMode.Workbench {
         }
 
         internal void RevealIfUndocked() {
-            if (startHidden && Alive && !Attached && Native.GetParent(Window) == IntPtr.Zero &&
-                !Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 4);
+            if (!startHidden || !Alive || Attached || Native.GetParent(Window) != IntPtr.Zero) return;
+            if (initialTaskBits.HasValue) {
+                Native.Style(Window, ExIndex, RestoreTaskBits(Native.GetWindowLongW(Window, ExIndex)));
+                initialTaskBits = null;
+            }
+            if (!Native.IsWindowVisible(Window)) Native.ShowWindow(Window, 4);
+        }
+
+        private int RestoreTaskBits(int value) {
+            return initialTaskBits.HasValue ? (value & ~(Native.AppWindow | Native.ToolWindow)) | initialTaskBits.Value : value;
         }
 
         internal void Prepare() {
@@ -230,7 +305,8 @@ namespace AliasMode.Workbench {
                 || Native.GetParent(Window) != IntPtr.Zero || !Native.GetWindowPlacement(Window, ref before))
                 throw new InvalidOperationException("窗口已变化或未响应，请刷新后重试。");
             style = Native.GetWindowLongW(Window, StyleIndex) & ~0x31000000; // placement restores visible/min/max
-            extended = Native.GetWindowLongW(Window, ExIndex);
+            extended = RestoreTaskBits(Native.GetWindowLongW(Window, ExIndex));
+            initialTaskBits = null;
             Attached = true;
             if (!visible) before.Show = 1;
             else Native.ShowWindow(Window, 0);

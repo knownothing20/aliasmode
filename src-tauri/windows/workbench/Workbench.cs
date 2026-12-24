@@ -130,13 +130,20 @@ namespace AliasMode.Workbench {
             base.WndProc(ref message);
         }
 
+        internal void Stage() {
+            if (ready) return;
+            // Force creation of the hidden native parent and attach each
+            // viewport before the workbench can appear on the desktop.
+            if (!IsHandleCreated) CreateHandle();
+            foreach (var b in items) b.Attach(this);
+            ready = true;
+            Arrange();
+        }
+
         protected override void OnLoad(EventArgs args) {
             base.OnLoad(args);
-            try {
-                foreach (var b in items) b.Attach(this);
-                ready = true;
-                Arrange();
-            } catch (Exception ex) {
+            try { Stage(); }
+            catch (Exception ex) {
                 ReleaseAll();
                 MessageBox.Show("组合失败，已尝试还原窗口。\n" + ex.Message);
             }
@@ -196,6 +203,7 @@ namespace AliasMode.Workbench {
         internal bool ActivateProfile(string id) {
             int index = items.FindIndex(w => w.Id == id && w.Alive);
             if (index < 0 || !ready) return false;
+            if (!Visible) return true;
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
             SelectLayout(index, 1);
