@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { Spaces, type SpaceView } from "./spaces.ts";
-import { spaceUrl, type SpacePage } from "./space-page.ts";
+import { desktopSpaces, Spaces, type SpaceView } from "./spaces.ts";
+import { BackgroundPage, BeforeClickError, SpaceError, spaceUrl, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
 
 const url = "https://example.test/";
 const managers: Spaces[] = [];
@@ -14,7 +14,9 @@ function gate() {
 
 function fixture() {
   const log: string[] = [];
-  const hooks = { acquire: Promise.resolve(), read: Promise.resolve(), reveal: Promise.resolve(), current: true };
+  const hooks = { acquire: Promise.resolve(), read: Promise.resolve(), reveal: Promise.resolve(), current: true,
+    closeFailures:0, releaseFailures:0, clickError:undefined as Error | undefined,
+    reply:undefined as SpaceSnapshot["reply"], retries:[] as (string | undefined)[] };
   const spaces = new Spaces({
     profiles: () => Array.from({ length:10 }, (_, i) => ({id:String(i), name:"Profile "+i, running:i !== 9})),
     current: () => hooks.current,
@@ -31,16 +33,24 @@ function fixture() {
     },
     acquire: async (id) => {
       await hooks.acquire;
-      return { ws:id, headless:id === "9", async release() { log.push("release "+id); } };
+      return { ws:id, headless:id === "9", async release() {
+        log.push("release "+id);
+        if (hooks.releaseFailures > 0) { hooks.releaseFailures--; throw new SpaceError("release failed"); }
+      } };
     },
     page: async (id): Promise<SpacePage> => ({
       async navigate() { log.push("navigate "+id); },
       async reveal() { log.push("reveal "+id); await hooks.reveal; },
-      async dispose(keep) { log.push((keep ? "keep " : "close ")+id); },
+      async dispose(keep,retryWs) {
+        log.push((keep ? "keep " : "close ")+id);
+        hooks.retries.push(retryWs);
+        if (hooks.closeFailures > 0) { hooks.closeFailures--; throw new SpaceError("close failed"); }
+      },
       async perform(action) {
         log.push(action.kind+" "+id);
         await hooks.read;
-        return { title:id, text:"fixture", controls:[{ref:"element-"+id,role:"button",label:"test"}] };
+        if (action.kind === "click" && hooks.clickError) throw hooks.clickError;
+        return { title:id, text:"fixture", reply:hooks.reply, controls:[{ref:"element-"+id,role:"button",label:"test"}] };
       },
     }),
   });
@@ -58,6 +68,163 @@ test("URL guard rejects credentials, unsafe schemes and malformed input", () => 
     expect(() => spaceUrl(value)).toThrow();
   expect(spaceUrl(url).href).toBe(url);
 });
+
+test("CDP close requires disappearance and retries never close a repurposed page",async()=>{
+  const original={type:"page",targetId:"original",url};
+  const target={...original,targetId:"background"};
+  let visible=false,closeCalls=0;
+  const server=Bun.serve({
+    hostname:"127.0.0.1",port:0,
+    fetch(req,s){ if(!s.upgrade(req)) return new Response(null,{status:400}); },
+    websocket:{message(socket,data){
+      const {id,method}=JSON.parse(String(data));
+      const responses:Record<string,unknown>={
+        "Target.getTargets":{targetInfos:[original,target]},
+        "Target.createTarget":{targetId:target.targetId},
+        "Target.attachToTarget":{sessionId:"session"},
+        "Page.getFrameTree":{frameTree:{frame:{id:"frame",url}}},
+        "Page.createIsolatedWorld":{executionContextId:1},
+        "Runtime.evaluate":{result:{value:visible?"visible":"hidden"}},
+        // Simulate a positive command receipt with a target that stays open.
+        "Target.closeTarget":{success:true},
+      };
+      const result=responses[method] ?? {};
+      if(method==="Target.closeTarget") closeCalls++;
+      socket.send(JSON.stringify({id,result}));
+    }},
+  });
+  try {
+    const ws="ws://127.0.0.1:"+server.port+"/devtools/browser/mock";
+    const page=await BackgroundPage.create(ws,false,new URL(url).origin);
+    const error=await page.dispose(false).catch(err=>err);
+    expect(error).toBeInstanceOf(SpaceError);
+    expect(error.message).toContain("无法确认后台页已关闭");
+    visible=true;
+    expect(await page.dispose(false,ws)).toBe("visible");
+    visible=false;
+    target.url="https://other.test/";
+    expect(await page.dispose(false,ws)).toBe("changed");
+    expect(closeCalls).toBe(1);
+  } finally {await server.stop(true);}
+});
+
+for (const kind of ["not_executed","unknown","executed"]) {
+  test("stop during click reports only the page acknowledgement: "+kind, async () => {
+    const { spaces,start,hooks,log } = fixture();
+    const task = await start();
+    const latch = gate();
+    hooks.read = latch.wait;
+    hooks.clickError = kind === "not_executed" ? new BeforeClickError("stale") :
+      kind === "unknown" ? new SpaceError("context lost") : undefined;
+    const click = spaces.request("click",{...task,ref:"element-0",waitFor:"reply"});
+    const stop = spaces.request("stop",task);
+    latch.open();
+    const result = await click as {outcome:string; clicked?:boolean; stable:boolean};
+    await stop;
+    expect(result.outcome).toBe(kind);
+    expect(result.clicked).toBe(kind==="executed" ? true : kind==="unknown" ? undefined : false);
+    expect(result.stable).toBe(false);
+    expect(log.filter(s=>s==="click 0")).toHaveLength(1);
+  });
+}
+
+test("lost click response pauses automation and never retries on resume",async()=>{
+  const {spaces,start,hooks,log}=fixture();
+  const task=await start();
+  hooks.clickError=new Error("disconnected");
+  const result=await spaces.request("click",{...task,ref:"element-0"});
+  expect(result).toMatchObject({outcome:"unknown",task:{status:"paused",lastClick:"unknown"}});
+  await spaces.request("resume",task,true);
+  expect(log.filter(e=>e==="click 0")).toHaveLength(1);
+});
+
+for (const swap of [false,true]) {
+  test("headless cleanup retry rechecks ownership in the lifecycle queue, swap="+swap,async()=>{
+    const ws="ws://127.0.0.1:12345/devtools/browser/mock";
+    let current="", attempts=0, locks=0;
+    const launch=gate();
+    const spaces=desktopSpaces({
+      store:{
+        listAgentTemporary:()=>[],
+        listProfiles:()=>[{id:"mock",name:"Mock",chromiumRuntime:"aliasmode"}],
+        getLaunch:()=>current?{ws:current,headless:true}:null,
+      },
+      launcher:{
+        certifiedActive:async()=>!!current,
+        start:async()=>{await launch.wait; current=ws; return {ws,port:12345};},
+        stop:async()=>{if (++attempts===1) return false; current=""; return true;},
+      },
+      admission:{run:async({kind}:{kind:string},fn:()=>Promise<unknown>)=>{
+        if(kind==="stop" && ++locks===2 && swap) current=ws+"-new";
+        return fn();
+      }},
+    } as any,".");
+    managers.push(spaces);
+    await spaces.request("start",{profileIds:["mock"],url,allowLaunch:true});
+    const task={id:spaces.list()[0]!.id};
+    const stopping=spaces.request("stop",task);
+    launch.open();
+    await expect(stopping).rejects.toThrow("未确认无界面浏览器");
+    expect(spaces.list()[0]?.cleanupPending).toBe(true);
+    expect(await spaces.request("stop",task)).toMatchObject({disposition:swap?"changed":"closed"});
+    expect(attempts).toBe(swap?1:2);
+    expect(current).toBe(swap?ws+"-new":"");
+  });
+}
+
+test("cleanup failure is visible and retried once on request only",async()=>{
+  const {spaces,start,hooks,log}=fixture();
+  const task=await start();
+  hooks.closeFailures=1;
+  await expect(spaces.request("stop",task)).rejects.toThrow("close failed");
+  expect(spaces.list()[0]).toMatchObject({cleanupPending:true,status:"failed"});
+  expect(spaces.busy("0")).toBe(true);
+  spaces.tick(Date.now()+1801000);
+  await expect(spaces.request("resume",task,true)).rejects.toThrow();
+  expect(hooks.retries).toEqual([undefined]);
+  await Promise.all([spaces.request("stop",task),spaces.request("stop",task)]);
+  expect(hooks.retries).toEqual([undefined,"0"]);
+  expect(log.filter(e=>e==="release 0")).toHaveLength(1);
+  expect(spaces.busy("0")).toBe(false);
+});
+
+test("changed instance after a failed cleanup is never a close target",async()=>{
+  const {spaces,start,hooks,log}=fixture();
+  const task=await start();
+  hooks.closeFailures=1;
+  await expect(spaces.request("stop",task)).rejects.toThrow();
+  hooks.current=false;
+  expect(await spaces.request("stop",task)).toMatchObject({disposition:"changed"});
+  expect(log.slice(-2)).toEqual(["keep 0","release 0"]);
+  expect(hooks.retries).toEqual([undefined,undefined]);
+});
+
+test("release retry skips an already closed page, manual removal is dashboard-only",async()=>{
+  const {spaces,start,hooks,log}=fixture();
+  const task=await start();
+  hooks.releaseFailures=2;
+  await expect(spaces.request("stop",task)).rejects.toThrow("release failed");
+  await expect(spaces.request("stop",task)).rejects.toThrow("release failed");
+  await expect(spaces.request("dismissCleanup",task)).rejects.toThrow();
+  await spaces.request("dismissCleanup",task,true);
+  expect(log.slice(-3)).toEqual(["close 0","release 0","release 0"]);
+  expect(spaces.list()).toHaveLength(0);
+});
+
+test("quiet partial answer without a completion marker is not a final reply",async()=>{
+  const {spaces,start,hooks}=fixture();
+  const task=await start();
+  const info=await spaces.request("inspect",task) as {versions:{reply:string}};
+  const params={...task,after:info.versions.reply,timeoutMs:2100};
+  hooks.reply={count:1,text:"partial",streaming:false};
+  const pending=await spaces.request("wait",params);
+  expect(pending).toMatchObject({completion:"unconfirmed",stable:false});
+  expect(pending).not.toHaveProperty("text");
+  hooks.reply={count:1,text:"full",streaming:false,completed:true};
+  expect(await spaces.request("wait",{...params,timeoutMs:3500})).toMatchObject({
+    completion:"confirmed",stable:true,text:"full",
+  });
+},8000);
 
 test("tab selection never launches a closed profile and disconnect leaves existing page open", async () => {
   const {spaces,log}=fixture();
@@ -140,6 +307,18 @@ test("stop during acquisition releases exactly once without creating a tab", asy
   await Promise.all(stops);
   expect(log).toEqual(["release 0"]);
   expect(spaces.list()).toHaveLength(0);
+});
+
+test("failed handoff keeps the connection paused for a retry", async () => {
+  const {spaces,start,hooks,log}=fixture();
+  const task=await start();
+  hooks.reveal=Promise.reject(new SpaceError("activation failed"));
+  await expect(spaces.request("takeover",task,true)).rejects.toThrow("activation failed");
+  expect(spaces.list()[0]?.status).toBe("paused");
+  await expect(spaces.request("dismissCleanup",task,true)).rejects.toThrow();
+  hooks.reveal=Promise.resolve();
+  await spaces.request("takeover",task,true);
+  expect(log.slice(-4)).toEqual(["reveal 0","reveal 0","keep 0","release 0"]);
 });
 
 test("handoff reserves the tab until release and never closes it", async () => {

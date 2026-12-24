@@ -23,13 +23,12 @@ const site = Bun.serve({ hostname:"127.0.0.1", port:0, fetch(req) {
       document.querySelector("button").onclick=()=>{
         const reply=document.createElement("model-response");
         document.body.append(reply);
-        reply.setAttribute("aria-busy","true");
         reply.textContent="partial";
         sends++;
         setTimeout(()=>{
           reply.textContent="reply "+sends+" "+document.querySelector("[role=textbox]").innerText;
-          reply.removeAttribute("aria-busy");
-        },1900);
+          reply.setAttribute("aria-busy","false");
+        },2400);
       };
     </script>`,{headers:{"content-type":"text/html"}});
   return new Response(`<title>Local fixture</title><label>Title<input placeholder="Title"></label>
@@ -65,12 +64,16 @@ async function close(id: string) {
   return true;
 }
 const generation = "d".repeat(64);
+let denyStopOnce = true;
 const nonce = crypto.randomUUID().replaceAll("-","").repeat(2);
 const dashboard = serveDashboard({ port:0, hostname:"127.0.0.1", paths:statePaths(root),
   appConfig:{read:()=>({mode:"local"})} as any,
   launcher:{certifiedActive:async (id:string)=>endpoints.has(id),
     start:async (id:string,_urls:string[],opts:any)=>{assert.equal(opts.headless,true);return launch(id);},
-    stop:close} as any,
+    stop:async (id:string)=>{
+      if (id === "two" && denyStopOnce) { denyStopOnce=false; return false; }
+      return close(id);
+    }} as any,
   store:{listAgentTemporary:()=>[],listProfiles:()=>profiles,getProfile:(id:string)=>profiles.find(p=>p.id===id),
     getLaunch:(id:string)=>endpoints.has(id)?{ws:endpoints.get(id),headless:true}:null} as any,
   health:{version:ALIASMODE_VERSION,instance:generation} as any,agentNonce:nonce,log:()=>{},
@@ -150,7 +153,13 @@ try {
     assert.equal((await ui("resume",id)).task.status,"ready");
   }
   console.log("PASS concurrent tabs, isolated actions, stale ref refusal, dashboard pause/resume");
-  await Promise.all(tasks.map((t:any)=>call("stop",{id:t.id})));
+  const owned = {id:tasks.find((t:any)=>t.profileId==="two").id};
+  await call("stop",{id:tasks.find((t:any)=>t.profileId==="one").id});
+  await assert.rejects(call("stop",owned));
+  assert.equal((await call("inspect",owned)).task.cleanupPending,true);
+  assert(endpoints.has("two"));
+  await call("stop",owned);
+  console.log("PASS failed headless release retained until explicit retry");
   assert.equal((await call("list")).tasks.length,0);
   assert.equal(endpoints.has("two"),false);
   assert(endpoints.has("one"));
@@ -195,6 +204,8 @@ try {
   const send=fresh.snapshot.controls.find((c:any)=>c.label==="Send message");
   const result=await call("click",{id,ref:send.ref,waitFor:"reply"});
   assert.equal(result.clicked,true);
+  assert.equal(result.outcome,"executed");
+  assert.equal(result.completion,"confirmed");
   assert.equal(result.stable,true);
   assert.equal(result.text,"reply 1 本地样例");
   assert.equal(result.after,fresh.versions.reply);

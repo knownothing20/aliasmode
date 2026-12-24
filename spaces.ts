@@ -1,5 +1,5 @@
 import { AgentControlSession, AGENT_CONTROL_PROTOCOL, type AgentControlDeps } from "./agent-control.ts";
-import { BackgroundPage, SpaceError, spaceUrl, listTabs, type SpaceAction, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
+import { BackgroundPage, BeforeClickError, SpaceError, spaceUrl, listTabs, type PageDisposition, type SpaceAction, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,11 +8,13 @@ export type SpacePreset = { id: string; profileIds: string[]; url: string; inter
 
 export type SpaceView = {
   existingTab?: boolean;
+  cleanupPending?: boolean;
+  lastClick?: "executed" | "not_executed" | "unknown";
   id: string; profileId: string; name: string; origin: string; headless: boolean;
   status: "starting" | "ready" | "working" | "paused" | "stopping" | "failed";
   interval: number; updatedAt: number; title?: string; error?: string;
 };
-type Lease = { ws: string; headless: boolean; release(): Promise<void> };
+type Lease = { ws: string; headless: boolean; owned?: boolean; release(): Promise<void | "changed"> };
 type Options = {
   presetsPath?: string;
   profiles(): { id: string; name: string; running: boolean }[];
@@ -24,7 +26,8 @@ type Options = {
 };
 type Task = {
   view: SpaceView; page?: SpacePage; lease?: Lease; result?: SpaceSnapshot;
-  work?: Promise<void>; lastUse: number; closing?: Promise<void>;
+  work?: Promise<unknown>; lastUse: number; closing?: Promise<void>;
+  disposition?: PageDisposition;
 };
 
 export function desktopSpaces(deps: AgentControlDeps, root: string) {
@@ -51,10 +54,27 @@ export function desktopSpaces(deps: AgentControlDeps, root: string) {
           info = await call("browser.open", 2, { profileId, headless: true });
         if (!info.ws || !/^ws:\/\/(127\.0\.0\.1|localhost):\d+\//.test(info.ws))
           throw new SpaceError("请先打开环境，或允许无界面启动");
-        return { ws: info.ws, headless: !!info.headless, async release() {
-          await session.disconnect();
-          if (info.ownedByConnection && deps.store.getLaunch(profileId)?.ws === info.ws)
-            throw new SpaceError("任务已停止，未确认无界面浏览器已退出，请检查环境状态");
+        const ws = info.ws;
+        let disconnected = false;
+        return { ws, headless: !!info.headless, owned:!!info.ownedByConnection, async release() {
+          if (!disconnected) {
+            disconnected = true;
+            await session.disconnect();
+          } else if (info.ownedByConnection && deps.store.getLaunch(profileId)?.ws === ws) {
+            // disconnect() is memoized. Explicit retries must go through the
+            // lifecycle queue, which rechecks the endpoint inside the lock.
+            const retry = new AgentControlSession(deps);
+            try {
+              await retry.enqueue(JSON.stringify({ protocol:AGENT_CONTROL_PROTOCOL, id:1, method:"browser.close",
+                params:{ profileId, expectedEndpoint:ws } }));
+            } finally { await retry.disconnect(); }
+          }
+          if (info.ownedByConnection) {
+            const current = deps.store.getLaunch(profileId);
+            if (current?.ws === ws)
+              throw new SpaceError("任务已停止，未确认无界面浏览器已退出，请检查环境状态");
+            if (current) return "changed" as const;
+          }
         } };
       } catch (error) {
         await session.disconnect();
@@ -174,8 +194,13 @@ export class Spaces {
         v.error = explain(error);
         if (!task.page) {
           const lease = task.lease;
-          task.lease = undefined;
-          await lease?.release().catch(() => {});
+          try {
+            await lease?.release();
+            task.lease = undefined;
+          } catch (releaseError) {
+            v.cleanupPending = true;
+            v.error = explain(releaseError);
+          }
         }
       }
     }
@@ -188,20 +213,29 @@ export class Spaces {
 
   private async perform(task: Task, action: SpaceAction) {
     const v = task.view;
+    let attempted = false;
     try {
       this.check(task);
+      attempted = true;
       const result = await task.page!.perform(action);
+      if (action.kind === "click") v.lastClick = "executed";
       if (v.status === "stopping") return;
       task.result = result ?? undefined;
       v.title = result?.title ?? v.title;
       v.error = undefined;
       if (v.status !== "paused") v.status = "ready";
     } catch (error) {
+      if (action.kind === "click") {
+        v.lastClick = !attempted || error instanceof BeforeClickError ? "not_executed" : "unknown";
+      }
+      const message = v.lastClick === "unknown" && action.kind === "click"
+        ? "点击结果不明，请检查页面，不要重复提交" : explain(error);
       if (v.status !== "stopping") {
         task.result = undefined;
         v.status = "paused";
-        v.error = explain(error);
+        v.error = message;
       }
+      return { message, outcome:v.lastClick };
     } finally { v.updatedAt = Date.now(); }
   }
 
@@ -217,21 +251,43 @@ export class Spaces {
 
   private stop(task: Task, keep = false) {
     if (task.closing) return task.closing;
-    task.view.status = "stopping";
+    const v = task.view;
+    v.status = "stopping";
     return task.closing = (async () => {
       await task.work;
+      if (keep && task.page) {
+        try {
+          this.check(task);
+          await task.page.reveal();
+        } catch (error) {
+          // No disposal has run yet. Keep the live session available for handoff.
+          v.status = "paused";
+          v.error = explain(error);
+          v.updatedAt = Date.now();
+          task.closing = undefined;
+          throw new SpaceError(v.error);
+        }
+      }
       try {
         if (task.page) {
-          try {
-            if (keep) {
-              this.check(task);
-              await task.page.reveal();
-            }
-          } finally { await task.page.dispose(keep || !!task.view.existingTab); }
+          const changed = !task.lease || !this.options.current(v.profileId,task.lease.ws);
+          const detach = keep || !!v.existingTab || changed || !!task.lease?.owned;
+          const disposition = await task.page.dispose(detach, v.cleanupPending && !detach ? task.lease?.ws : undefined);
+          task.disposition = changed ? "changed" : disposition || (detach ? "detached" : "closed");
+          task.page = undefined;
         }
-      } finally {
-        try { await task.lease?.release(); }
-        finally { this.tasks.delete(task.view.id); }
+        const released = await task.lease?.release();
+        if (released === "changed") task.disposition = "changed";
+        else if (task.lease?.owned && task.disposition !== "changed") task.disposition = "closed";
+        this.tasks.delete(v.id);
+      } catch (error) {
+        v.error = explain(error);
+        v.status = "failed";
+        v.cleanupPending = true;
+        v.updatedAt = Date.now();
+        task.result = undefined;
+        task.closing = undefined;
+        throw new SpaceError(v.error);
       }
     })();
   }
@@ -246,6 +302,7 @@ export class Spaces {
     if (v.status !== "ready" || !task.page) throw new SpaceError("请先等待标签就绪");
     v.status = "working";
     let stable = false;
+    let missingSignal = false;
     task.work = (async () => {
       let previous = "", since = 0;
       const deadline = Date.now() + timeout;
@@ -257,7 +314,9 @@ export class Spaces {
           task.result = result;
           v.title = result.title;
           const version = revisions(result)![mode];
-          if (version === params.after || (mode === "reply" && (!result.reply?.text || result.reply.streaming))) {
+          missingSignal = mode === "reply" && version !== params.after && !!result.reply?.text &&
+            !result.reply.streaming && result.reply.completed !== true;
+          if (version === params.after || (mode === "reply" && (!result.reply?.text || result.reply.streaming || missingSignal))) {
             previous = "";
           } else if (previous !== version) {
             previous = version;
@@ -275,7 +334,9 @@ export class Spaces {
     })();
     await task.work;
     if (v.error) throw new SpaceError(v.error);
-    return { task:{...v}, stable, versions:revisions(task.result), ...(stable ? {
+    return { task:{...v}, stable, versions:revisions(task.result),
+      ...(mode === "reply" ? { completion:stable ? "confirmed" : missingSignal ? "unconfirmed" : "pending" } : {}),
+      ...(stable ? {
       text:mode === "reply" ? task.result?.reply?.text : task.result?.text,
     } : {}) };
   }
@@ -301,10 +362,16 @@ export class Spaces {
     if (!task) throw new SpaceError("任务不存在或已结束");
     const v = task.view;
     task.lastUse = Date.now();
+    if (op === "dismissCleanup" && dashboard && v.cleanupPending && !task.closing) {
+      this.tasks.delete(v.id);
+      return { dismissed:true };
+    }
+    if (v.cleanupPending && op !== "stop" && op !== "inspect")
+      throw new SpaceError("任务已停止，请检查待清理的资源");
     if (op === "wait") return this.waitForChange(task,params);
     if (op === "stop") {
       try { await this.stop(task); } catch (e) { throw new SpaceError(explain(e)); }
-      return { stopped: true };
+      return { stopped: true, disposition:task.disposition };
     }
     if (op === "pause" && (v.status === "ready" || v.status === "working")) {
       v.status = "paused";
@@ -323,22 +390,30 @@ export class Spaces {
       if (mode !== undefined && mode !== "reply" && mode !== "page")
         throw new SpaceError("等待类型无效，未执行点击");
       const after = mode ? revisions(task.result)?.[mode] : undefined;
-      await this.run(task, { kind: op, ref: params.ref as string, text: op === "fill" ? params.text as string : undefined });
+      const failure = await this.run(task, { kind: op, ref: params.ref as string, text: op === "fill" ? params.text as string : undefined });
+      if (failure && op === "click") {
+        return { task:{...v}, outcome:failure.outcome, stable:false, after, notice:failure.message,
+          ...(failure.outcome === "not_executed" ? { clicked:false } : {}) };
+      }
+      if (failure) throw new SpaceError(failure.message);
       if (v.error) throw new SpaceError(v.error);
+      const receipt = { clicked:true, outcome:"executed", after };
       if (mode && after) {
-        if (v.status !== "ready") return { task:{...v}, clicked:true, stable:false, after };
+        if (v.status !== "ready") return { task:{...v}, ...receipt, stable:false };
         try {
-          return { ...(await this.waitForChange(task,{mode,after})), clicked:true, after };
+          return { ...(await this.waitForChange(task,{mode,after})), ...receipt };
         } catch {
-          return { task:{...v}, clicked:true, stable:false, after, notice:"点击已执行，未确认结果。请先检查页面，不要重复提交" };
+          return { task:{...v}, ...receipt, stable:false, notice:"点击已执行，未确认结果。请先检查页面，不要重复提交" };
         }
       }
+      if (op === "click") return { task:{...v}, ...receipt };
     } else if (op !== "inspect") throw new SpaceError("当前状态不支持该操作");
     return { task: { ...v }, snapshot: task.result, versions:revisions(task.result) };
   }
 
   tick(now = Date.now()) {
     for (const t of this.tasks.values()) {
+      if (t.view.cleanupPending) continue;
       if (now - t.lastUse >= 30 * 60_000) { void this.stop(t).catch(() => {}); continue; }
       const v = t.view;
       if (v.interval && v.status === "ready" && now - v.updatedAt >= v.interval * 60_000)
@@ -349,6 +424,6 @@ export class Spaces {
   async shutdown() {
     this.closing = true;
     clearInterval(this.timer);
-    await Promise.allSettled([...this.tasks.values()].map(t => this.stop(t)));
+    await Promise.allSettled([...this.tasks.values()].filter(t => !t.view.cleanupPending).map(t => this.stop(t)));
   }
 }

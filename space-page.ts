@@ -5,12 +5,14 @@ export type SpaceAction = { kind: "read" | "fill" | "click"; ref?: string; text?
 export type SpaceSnapshot = {
   title: string;
   text: string;
-  reply?: { text: string; count: number; streaming: boolean };
+  reply?: { text: string; count: number; streaming: boolean; completed?: boolean };
   controls: { ref: string; role: string; label: string }[];
 };
 export type SpacePage = Pick<BackgroundPage, "navigate" | "perform" | "reveal" | "dispose">;
 
 export class SpaceError extends Error {}
+export class BeforeClickError extends SpaceError {}
+export type PageDisposition = "detached" | "visible" | "last" | "closed" | "changed";
 
 export type TabChoice = { tabId: string; title: string; origin: string };
 type PageTarget = { type: string; subtype?: string; targetId: string; title?: string; url: string };
@@ -100,10 +102,14 @@ function inPage(action: SpaceAction, origin: string, allowVisible: boolean, pref
   }
   const answers = document.querySelectorAll<HTMLElement>("model-response, [data-message-author-role=assistant]");
   const latest = answers[answers.length-1];
+  const streaming = !!latest && (latest.matches('[aria-busy=true],[data-is-streaming=true]') ||
+    Array.from(document.querySelectorAll<HTMLElement>('button.stop-button,button[aria-label="Stop response"],button[aria-label="停止回答"],button[data-testid="stop-button"]')).some(safe));
   const reply = latest && {
     text: (latest.querySelector<HTMLElement>("message-content, .markdown") || latest).innerText.trim().slice(-16000),
     count: answers.length,
-    streaming: latest.matches('[aria-busy=true]') || !!document.querySelector('button.stop-button,button[aria-label="Stop response"],button[aria-label="停止回答"],button[data-testid="stop-button"]'),
+    streaming,
+    // Text can stall for seconds. Require a positive signal on this answer.
+    completed: !streaming && latest.matches('[aria-busy=false],[data-is-streaming=false]'),
   };
   return { title: document.title.slice(0, 200), text: document.body?.innerText.slice(0, 16000) ?? "", controls, reply };
 }
@@ -168,30 +174,52 @@ export class BackgroundPage {
       executionContextId, functionDeclaration: inPage.toString(), arguments: args, returnByValue: true,
     });
     if (exceptionDetails || !result?.value) throw new SpaceError("页面在操作中发生变化，请检查后再继续");
-    if (result.value.error) throw new SpaceError(result.value.error);
+    if (result.value.error) {
+      if (action.kind === "click") throw new BeforeClickError(result.value.error);
+      throw new SpaceError(result.value.error);
+    }
+    if (action.kind === "click" && result.value.done !== true) throw new SpaceError("点击未确认");
     return action.kind === "read" ? result.value : null;
   }
 
   async reveal() { await this.cdp.send("Target.activateTarget", { targetId: this.target }); }
-  async dispose(keep: boolean) {
+  async dispose(keep: boolean, retryWs?: string): Promise<PageDisposition | void> {
+    if (keep || this.borrowed) {
+      this.cdp.close();
+      return "detached";
+    }
+    // The original session is closed even when teardown fails. Reconnect only
+    // to the checked original browser and the exact target on explicit retry.
+    const cdp = retryWs ? await openCdp(retryWs, 5000) : this.cdp;
     try {
-      if (!keep && !this.borrowed) {
-        const { targetInfos } = await this.cdp.send("Target.getTargets");
-        const pages = targetInfos.filter((t: {type:string}) => t.type === "page");
-        if (pages.some((t: {targetId:string}) => t.targetId === this.target)) {
-          if (!this.headless) {
-            const page = pages.find((t: {targetId:string}) => t.targetId === this.target);
-            if (!pages.some((t: typeof page) => t.targetId !== this.target && t.browserContextId === page.browserContextId))
-              throw new SpaceError("这是最后一个标签，已保留窗口");
-            const visible = await this.cdp.send("Runtime.evaluate", {
-              expression: "document.visibilityState", returnByValue: true,
-            }, this.session);
-            if (visible.result?.value !== "hidden") throw new SpaceError("已停止任务，正在显示的标签已保留");
-          }
-          const result = await this.cdp.send("Target.closeTarget", { targetId: this.target });
-          if (!result.success) throw new SpaceError("无法确认后台页已关闭");
+      const targets = async () => (await cdp.send("Target.getTargets")).targetInfos as (PageTarget & {browserContextId?:string})[];
+      const pages = (await targets()).filter(t => t.type === "page");
+      const page = pages.find(t => t.targetId === this.target);
+      if (!page) return "closed";
+      if (retryWs && !choices(retryWs,[page]).some(t => t.choice.origin === this.origin)) return "changed";
+      if (!this.headless) {
+        if (!pages.some(t => t.targetId !== this.target && t.browserContextId === page.browserContextId))
+          return "last";
+        const sessionId = retryWs
+          ? (await cdp.send("Target.attachToTarget", { targetId:this.target, flatten:true })).sessionId : this.session;
+        if (!sessionId) throw new SpaceError("无法核实原标签状态");
+        const { frameTree } = await cdp.send("Page.getFrameTree",{},sessionId);
+        const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
+          frameId:frameTree.frame.id, worldName:"aliasmode-space-"+this.target,
+        },sessionId);
+        const visible = await cdp.send("Runtime.evaluate", {
+          expression:"document.visibilityState", contextId:executionContextId, returnByValue:true,
+        }, sessionId);
+        if (visible.result?.value !== "hidden") return "visible";
+      }
+      const result = await cdp.send("Target.closeTarget", { targetId:this.target });
+      if (result.success) {
+        for (let i=0;i<10;i++) {
+          if (!(await targets()).some(t => t.targetId === this.target)) return "closed";
+          await Bun.sleep(100);
         }
       }
-    } finally { this.cdp.close(); }
+      throw new SpaceError("无法确认后台页已关闭");
+    } finally { cdp.close(); }
   }
 }

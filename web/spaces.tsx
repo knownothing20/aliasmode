@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SpaceView, SpacePreset } from "../spaces.ts";
 import type { SpaceSnapshot, TabChoice } from "../space-page.ts";
 import { spaceRequest } from "./api.ts";
+import { useConfirm } from "./confirm.tsx";
 import "./spaces.css";
 
 type Roster = { tasks: SpaceView[]; profiles: { id: string; name: string; running: boolean }[]; presets: SpacePreset[] };
@@ -45,6 +46,8 @@ function ControlPanel({initial,zh,onScripts,close}:{
   initial:string[]; zh:boolean; onScripts:()=>void; close:(tasks:SpaceView[])=>void;
 }) {
   const tr = (cn:string, en:string) => zh ? cn : en;
+  const confirm = useConfirm();
+  const [notice,setNotice] = useState("");
   const [data, setData] = useState<Roster>({ tasks:[], profiles:[], presets:[] });
   const [chosen, setChosen] = useState([...initial]);
   const [tabs,setTabs] = useState<{profileId:string;tabs:TabChoice[]}>();
@@ -73,15 +76,24 @@ function ControlPanel({initial,zh,onScripts,close}:{
     return () => { clearInterval(timer); sequence.current++; };
   }, []);
   async function act(op:string, input: Record<string,unknown>) {
+    if (op === "dismissCleanup" && !await confirm({
+      title:tr("移除待清理记录","Dismiss cleanup record"),
+      message:tr("不会关闭网页或浏览器。请先检查并手动处理残留资源，移除后无法再通过此任务清理。","No tabs or browser will close. Check leftover resources first. This task cannot be retried after removal."),
+      confirmLabel:tr("移除记录","Dismiss"), danger:true,
+    })) return;
     setBusy(true);
     setError("");
+    setNotice("");
     try {
       if (op === "tabs") {
         setTabs(undefined);
         setTabs(await spaceRequest<{profileId:string;tabs:TabChoice[]}>(op,input));
         return;
       }
-      const result = await spaceRequest<{task:SpaceView; snapshot?:SpaceSnapshot}>(op,input);
+      const result = await spaceRequest<{task:SpaceView; snapshot?:SpaceSnapshot; disposition?:string}>(op,input);
+      if (op === "stop" && result.disposition && result.disposition !== "closed")
+        setNotice(result.disposition === "changed" ? tr("环境或页面已变化，未关闭新实例。","The target changed. The new instance was left alone.") :
+          tr("已断开控制，原标签已保留。","Disconnected. The tab was kept open."));
       if (op === "attach") setTabs(undefined);
       if (op === "start") { setChosen([]); setLaunch(false); }
       if (op === "inspect" || op === "read") setDetail(result);
@@ -148,6 +160,7 @@ function ControlPanel({initial,zh,onScripts,close}:{
     </section>
     </details>
     {(error || offline) && <div role="alert" className="modal-err">{offline || error}</div>}
+    {notice && <p role="status">{notice}</p>}
     <section className="spaces-tasks">
       <header><h2>{tr("任务中心","Tasks")} <small>{data.tasks.length}</small></h2><button className="btn ghost" disabled={busy} onClick={()=>void refresh()}>{tr("刷新","Refresh")}</button></header>
       {!data.tasks.length && <div className="spaces-empty"><strong>{tr("暂无后台任务","No tasks running")}</strong>
@@ -167,10 +180,13 @@ function ControlPanel({initial,zh,onScripts,close}:{
               {(status==="ready" || status==="working") && action("pause",tr("暂停","Pause"))}
               {status==="paused" && action("resume",tr("继续","Resume"))}
               {!task.headless && available && action("takeover",tr("接管","Take over"))}
-              {status!=="stopping" && action("stop",task.existingTab ? tr("断开","Detach") : tr("停止","Stop"))}
+              {status!=="stopping" && (task.cleanupPending ? <>
+                {action("stop",tr("重试清理","Retry cleanup"))}
+                {action("dismissCleanup",tr("移除记录","Dismiss"))}
+              </> : action("stop",task.existingTab ? tr("断开","Detach") : tr("停止","Stop")))}
             </div>
           </div>
-          {task.error && <p className="spaces-error">{task.error}</p>}
+          {task.error && <p className="spaces-error">{task.cleanupPending && tr("清理未确认 · ","Cleanup unconfirmed · ")}{task.error}</p>}
           {detail?.task.id === id && <details open className="spaces-preview"><summary>{detail.snapshot?.title || task.origin} · {new Date(detail.task.updatedAt).toLocaleTimeString()}</summary>
             <pre>{detail.snapshot?.text || tr("暂无快照，请重新读取。","No snapshot. Read the page again.")}</pre></details>}
         </article>;
