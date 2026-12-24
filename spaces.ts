@@ -1,11 +1,13 @@
 import { AgentControlSession, AGENT_CONTROL_PROTOCOL, type AgentControlDeps } from "./agent-control.ts";
-import { BackgroundPage, SpaceError, spaceUrl, type SpaceAction, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
+import { BackgroundPage, SpaceError, spaceUrl, listTabs, type SpaceAction, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type SpacePreset = { id: string; profileIds: string[]; url: string; interval: number };
 
 export type SpaceView = {
+  existingTab?: boolean;
   id: string; profileId: string; name: string; origin: string; headless: boolean;
   status: "starting" | "ready" | "working" | "paused" | "stopping" | "failed";
   interval: number; updatedAt: number; title?: string; error?: string;
@@ -16,6 +18,8 @@ type Options = {
   profiles(): { id: string; name: string; running: boolean }[];
   acquire(id: string, allowLaunch: boolean): Promise<Lease>;
   current(id: string, ws: string): boolean;
+  tabs?: typeof listTabs;
+  attach?: (ws: string, tabId: string) => Promise<{page:SpacePage; origin:string}>;
   page?: typeof BackgroundPage.create | ((ws: string, headless: boolean, origin: string) => Promise<SpacePage>);
 };
 type Task = {
@@ -64,6 +68,15 @@ function explain(error: unknown) {
   return error instanceof SpaceError ? error.message : "操作未确认，请检查页面或环境状态。请勿自动重试";
 }
 
+function revisions(snapshot?: SpaceSnapshot) {
+  if (!snapshot) return undefined;
+  const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  return {
+    page: hash([snapshot.title,snapshot.text]),
+    reply: hash([snapshot.reply?.count ?? 0,snapshot.reply?.text ?? ""]),
+  };
+}
+
 export class Spaces {
   private tasks = new Map<string, Task>();
   private closing = false;
@@ -108,10 +121,14 @@ export class Spaces {
     return { saved:true };
   }
 
-  private start(params: Record<string, unknown>) {
-    const ids = params.profileIds;
-    const url = spaceUrl(params.url);
-    const interval = params.interval ?? 0;
+  private start(params: Record<string, unknown>, existingTab = false) {
+    const ids = existingTab ? [params.profileId] : params.profileIds;
+    const tabId = existingTab ? params.tabId : undefined;
+    if (existingTab && (typeof tabId !== "string" || !/^[0-9a-f]{64}$/.test(tabId)))
+      throw new SpaceError("请先列出并选择已有网页标签");
+    const url = existingTab ? undefined : spaceUrl(params.url);
+    const interval = existingTab ? 0 : params.interval ?? 0;
+    const launch = !existingTab && params.allowLaunch === true;
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > 8 || new Set(ids).size !== ids.length ||
         ids.some(id => typeof id !== "string") || this.tasks.size + ids.length > 8 ||
         typeof interval !== "number" || ![0,1,5,15].includes(interval))
@@ -120,29 +137,35 @@ export class Spaces {
     const batch = ids.map(id => {
       const p = profiles.find(p => p.id === id);
       if (!p || this.busy(id)) throw new SpaceError("环境不可用或已在运行任务");
-      if (!p.running && params.allowLaunch !== true) throw new SpaceError("所选环境未打开，请先打开或允许无界面启动");
+      if (!p.running && !launch) throw new SpaceError("所选环境未打开，请先打开环境");
       return p;
     });
     return batch.map(p => {
-      const view: SpaceView = { id: crypto.randomUUID(), profileId: p.id, name: p.name, origin: url.origin,
+      const view: SpaceView = { id: crypto.randomUUID(), profileId: p.id, name: p.name, origin: url?.origin ?? "", existingTab,
         headless: !p.running, status: "starting", updatedAt: Date.now(), interval };
       const task: Task = { view, lastUse: Date.now() };
       this.tasks.set(view.id, task);
-      task.work = this.setup(task, url, params.allowLaunch === true);
+      task.work = this.setup(task, url, launch, tabId as string | undefined);
       return { ...view };
     });
   }
 
-  private async setup(task: Task, url: URL, launch: boolean) {
+  private async setup(task: Task, url: URL | undefined, launch: boolean, tabId?: string) {
     const v = task.view;
     try {
       task.lease = await this.options.acquire(v.profileId, launch);
       if (task.closing) return;
       v.headless = task.lease.headless;
       this.check(task);
-      task.page = await (this.options.page ?? BackgroundPage.create)(task.lease.ws, v.headless, url.origin);
-      if (task.closing) return;
-      await task.page.navigate(url.href);
+      if (v.existingTab) {
+        const attached = await (this.options.attach ?? BackgroundPage.attach)(task.lease.ws, tabId!);
+        task.page = attached.page;
+        v.origin = attached.origin;
+      } else {
+        task.page = await (this.options.page ?? BackgroundPage.create)(task.lease.ws, v.headless, url!.origin);
+        if (task.closing) return;
+        await task.page.navigate(url!.href);
+      }
       if (task.closing) return;
       await this.perform(task, { kind: "read" });
     } catch (error) {
@@ -204,7 +227,7 @@ export class Spaces {
               this.check(task);
               await task.page.reveal();
             }
-          } finally { await task.page.dispose(keep); }
+          } finally { await task.page.dispose(keep || !!task.view.existingTab); }
         }
       } finally {
         try { await task.lease?.release(); }
@@ -213,15 +236,72 @@ export class Spaces {
     })();
   }
 
+  private async waitForChange(task: Task, params: Record<string, unknown>) {
+    const mode = params.mode ?? "reply";
+    const timeout = params.timeoutMs ?? 12000;
+    if ((mode !== "page" && mode !== "reply") || typeof params.after !== "string" ||
+        !/^[0-9a-f]{64}$/.test(params.after) || !Number.isInteger(timeout) || typeof timeout !== "number" ||
+        timeout < 1000 || timeout > 30000) throw new SpaceError("请提供读取时的版本和 1–30 秒的等待时间");
+    const v = task.view;
+    if (v.status !== "ready" || !task.page) throw new SpaceError("请先等待标签就绪");
+    v.status = "working";
+    let stable = false;
+    task.work = (async () => {
+      let previous = "", since = 0;
+      const deadline = Date.now() + timeout;
+      try {
+        while (v.status === "working" && Date.now() < deadline) {
+          this.check(task);
+          const result = await task.page!.perform({ kind:"read" });
+          if (v.status !== "working" || !result) break;
+          task.result = result;
+          v.title = result.title;
+          const version = revisions(result)![mode];
+          if (version === params.after || (mode === "reply" && (!result.reply?.text || result.reply.streaming))) {
+            previous = "";
+          } else if (previous !== version) {
+            previous = version;
+            since = Date.now();
+          } else if (Date.now() - since >= 1500) { stable = true; break; }
+          await Bun.sleep(Math.max(0,Math.min(500,deadline-Date.now())));
+        }
+      } catch (error) {
+        if (v.status === "working") { v.status = "paused"; v.error = explain(error); }
+        task.result = undefined;
+      } finally {
+        if (v.status === "working") v.status = "ready";
+        v.updatedAt = Date.now();
+      }
+    })();
+    await task.work;
+    if (v.error) throw new SpaceError(v.error);
+    return { task:{...v}, stable, versions:revisions(task.result), ...(stable ? {
+      text:mode === "reply" ? task.result?.reply?.text : task.result?.text,
+    } : {}) };
+  }
+
   async request(op: string, params: Record<string, unknown>, dashboard = false): Promise<unknown> {
     if (this.closing) throw new SpaceError("工作空间已关闭");
+    if (dashboard && op === "status") return { tasks:this.list() };
     if (op === "list") return { tasks: this.list(), profiles: this.options.profiles(), ...(dashboard ? {presets:this.presets()} : {}) };
     if (dashboard && (op === "save" || op === "forget")) return this.editPreset(op, params);
     if (op === "start") return { tasks: this.start(params) };
+    if (op === "tabs") {
+      const p = this.options.profiles().find(p => p.id === params.profileId && p.running);
+      if (!p) throw new SpaceError("请指定已打开的本地环境");
+      const lease = await this.options.acquire(p.id,false);
+      try {
+        const tabs = await (this.options.tabs ?? listTabs)(lease.ws);
+        if (!this.options.current(p.id,lease.ws)) throw new SpaceError("环境已重启，请重新选择");
+        return { profileId:p.id,tabs };
+      } finally { await lease.release(); }
+    }
+    if (op === "attach") return { tasks:this.start(params,true) };
     const task = this.tasks.get(String(params.id));
     if (!task) throw new SpaceError("任务不存在或已结束");
     const v = task.view;
     task.lastUse = Date.now();
+    if (op === "wait") return this.waitForChange(task,params);
     if (op === "stop") {
       try { await this.stop(task); } catch (e) { throw new SpaceError(explain(e)); }
       return { stopped: true };
@@ -239,10 +319,22 @@ export class Spaces {
       v.status = "ready";
       await this.run(task, { kind: "read" });
     } else if (op === "read" || op === "fill" || op === "click") {
+      const mode = op === "click" ? params.waitFor : undefined;
+      if (mode !== undefined && mode !== "reply" && mode !== "page")
+        throw new SpaceError("等待类型无效，未执行点击");
+      const after = mode ? revisions(task.result)?.[mode] : undefined;
       await this.run(task, { kind: op, ref: params.ref as string, text: op === "fill" ? params.text as string : undefined });
       if (v.error) throw new SpaceError(v.error);
+      if (mode && after) {
+        if (v.status !== "ready") return { task:{...v}, clicked:true, stable:false, after };
+        try {
+          return { ...(await this.waitForChange(task,{mode,after})), clicked:true, after };
+        } catch {
+          return { task:{...v}, clicked:true, stable:false, after, notice:"点击已执行，未确认结果。请先检查页面，不要重复提交" };
+        }
+      }
     } else if (op !== "inspect") throw new SpaceError("当前状态不支持该操作");
-    return { task: { ...v }, snapshot: task.result };
+    return { task: { ...v }, snapshot: task.result, versions:revisions(task.result) };
   }
 
   tick(now = Date.now()) {

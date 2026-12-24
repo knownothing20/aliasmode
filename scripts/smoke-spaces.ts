@@ -13,7 +13,25 @@ const base = process.env.AM_SPACE_ROOT!;
 const chrome = process.env.AM_SPACE_CHROME!;
 assert(base && /^leon-work-[0-9a-f]{32}$/.test(basename(base)) && chrome);
 const root = mkdtempSync(join(base,"space-"));
-const site = Bun.serve({ hostname:"127.0.0.1", port:0, fetch() {
+const site = Bun.serve({ hostname:"127.0.0.1", port:0, fetch(req) {
+  if (new URL(req.url).pathname === "/chat") return new Response(`<!doctype html><meta charset="utf-8">
+    <title>Local chat</title><model-response>old answer</model-response>
+    <rich-textarea><div contenteditable="true" role="textbox" aria-label="Prompt"></div></rich-textarea>
+    <button class="send-button" aria-label="Send message">Send</button>
+    <script>
+      let sends=0;
+      document.querySelector("button").onclick=()=>{
+        const reply=document.createElement("model-response");
+        document.body.append(reply);
+        reply.setAttribute("aria-busy","true");
+        reply.textContent="partial";
+        sends++;
+        setTimeout(()=>{
+          reply.textContent="reply "+sends+" "+document.querySelector("[role=textbox]").innerText;
+          reply.removeAttribute("aria-busy");
+        },1900);
+      };
+    </script>`,{headers:{"content-type":"text/html"}});
   return new Response(`<title>Local fixture</title><label>Title<input placeholder="Title"></label>
     <button onclick="document.querySelector('p').textContent=document.querySelector('input').value">Preview</button>
     <p>Empty</p><input type="password"><input autocomplete="one-time-code">
@@ -87,7 +105,7 @@ try {
   const transport = new StdioClientTransport({command,args,env:{ALIASMODE_RUNTIME_DESCRIPTOR:descriptor,
     APPDATA:process.env.APPDATA!,LOCALAPPDATA:process.env.LOCALAPPDATA!,PATH:process.env.PATH!,SystemRoot:process.env.SystemRoot!}});
   await mcp.connect(transport);
-  assert.equal((await mcp.listTools()).tools.length,8);
+  assert.equal((await mcp.listTools()).tools.length,11);
   assert.equal((await call("list")).profiles.length,2);
   const preset = async (params:object) => (await fetch(api,{...req,headers:{"content-type":"application/json",
     authorization:"Bearer "+nonce},body:JSON.stringify(params)})).json() as Promise<any>;
@@ -138,6 +156,53 @@ try {
   assert(endpoints.has("one"));
   const after = (await original.send("Target.getTargets")).targetInfos.filter((t:any)=>t.type==="page");
   assert.deepEqual(after.map((t:any)=>t.targetId),before.map((t:any)=>t.targetId));
+  const targetId=before[0].targetId;
+  const {sessionId}=await original.send("Target.attachToTarget",{targetId,flatten:true});
+  await original.send("Page.enable",{},sessionId);
+  async function navigate(path:string) {
+    const loaded=original.once("Page.domContentEventFired",sessionId);
+    await original.send("Page.navigate",{url:new URL(path,site.url).href},sessionId);
+    await loaded;
+  }
+  const profileId="one";
+  await navigate("/chat?private=one");
+  const tabList = await call("tabs",{profileId});
+  assert.equal(tabList.tabs.length,1);
+  assert(!JSON.stringify(tabList).includes("private") && !JSON.stringify(tabList).includes(targetId));
+  assert.equal(tabList.tabs[0].title,"Local chat");
+  const attach = async (tabId:string) => {
+    const {tasks}=await call("attach",{profileId,tabId});
+    const id=tasks[0].id;
+    for(let i=0;i<60;i++) {
+      const info=await call("inspect",{id});
+      if(info.task.status!=="starting") return info;
+      await Bun.sleep(100);
+    }
+    throw Error("attach timeout");
+  };
+  await navigate("/chat?private=two");
+  const stale=await attach(tabList.tabs[0].tabId);
+  assert.equal(stale.task.status,"failed");
+  await call("stop",{id:stale.task.id});
+  const attached=await attach((await call("tabs",{profileId})).tabs[0].tabId);
+  assert.equal(attached.task.status,"ready");
+  assert.equal(attached.task.existingTab,true);
+  const id=attached.task.id;
+  assert.equal((await call("wait",{id,after:attached.versions.reply,timeoutMs:1000})).stable,false);
+  const editor=(await call("read",{id})).snapshot.controls.find((c:any)=>c.role==="textbox");
+  await call("fill",{id,ref:editor.ref,text:"本地样例"});
+  const fresh=await call("read",{id});
+  const send=fresh.snapshot.controls.find((c:any)=>c.label==="Send message");
+  const result=await call("click",{id,ref:send.ref,waitFor:"reply"});
+  assert.equal(result.clicked,true);
+  assert.equal(result.stable,true);
+  assert.equal(result.text,"reply 1 本地样例");
+  assert.equal(result.after,fresh.versions.reply);
+  await call("stop",{id});
+  const preserved=(await original.send("Target.getTargets")).targetInfos.filter((t:any)=>t.type==="page");
+  assert.deepEqual(preserved.map((t:any)=>t.targetId),before.map((t:any)=>t.targetId));
+  assert.equal((await original.send("Runtime.evaluate",{expression:"document.querySelectorAll('model-response').length"},sessionId)).result.value,2);
+  console.log("PASS original tab binding, stale URL rejection, old and streaming reply guards, one click, detach");
   original.close();
   console.log("PASS original tab preserved and only owned headless process closed");
 } finally {

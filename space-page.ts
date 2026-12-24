@@ -1,14 +1,37 @@
 import { openCdp, type CdpConnection } from "./cdp.ts";
+import { createHash } from "node:crypto";
 
 export type SpaceAction = { kind: "read" | "fill" | "click"; ref?: string; text?: string };
 export type SpaceSnapshot = {
   title: string;
   text: string;
+  reply?: { text: string; count: number; streaming: boolean };
   controls: { ref: string; role: string; label: string }[];
 };
 export type SpacePage = Pick<BackgroundPage, "navigate" | "perform" | "reveal" | "dispose">;
 
 export class SpaceError extends Error {}
+
+export type TabChoice = { tabId: string; title: string; origin: string };
+type PageTarget = { type: string; subtype?: string; targetId: string; title?: string; url: string };
+
+// Never send raw CDP targets or URLs containing account or query data to clients.
+function choices(ws: string, targets: PageTarget[]) {
+  return targets.flatMap(t => {
+    if (t.type !== "page" || t.subtype || !t.targetId) return [];
+    let origin: string;
+    try { origin = spaceUrl(t.url).origin; } catch { return []; }
+    const tabId = createHash("sha256").update(JSON.stringify([ws,t.targetId,t.url])).digest("hex");
+    return [{ targetId:t.targetId, choice:{tabId, origin, title:(t.title || "").slice(0,160)} }];
+  });
+}
+
+export async function listTabs(ws: string): Promise<TabChoice[]> {
+  const cdp = await openCdp(ws, 5000);
+  try {
+    return choices(ws, (await cdp.send("Target.getTargets")).targetInfos).map(t => t.choice);
+  } finally { cdp.close(); }
+}
 
 export function spaceUrl(raw: unknown): URL {
   if (typeof raw !== "string" || raw.length > 4096) throw new SpaceError("需要完整的网页地址");
@@ -21,9 +44,9 @@ export function spaceUrl(raw: unknown): URL {
 
 // Run fixed code in a separate JS world. Keep node handles there, never
 // re-resolve a stale reference by index in a changed document.
-function inPage(action: SpaceAction, origin: string, hidden: boolean, prefix: string) {
+function inPage(action: SpaceAction, origin: string, allowVisible: boolean, prefix: string) {
   if (location.origin !== origin) return { error: "页面已跳转到其他站点，请人工检查" };
-  if (!hidden && document.visibilityState === "visible") return { error: "页面正在前台，请切回其他标签后继续" };
+  if (!allowVisible && document.visibilityState === "visible") return { error: "页面正在前台，请切回其他标签后继续" };
   const state = globalThis as typeof globalThis & { spaceNodes?: Map<string, HTMLElement> };
   const safe = (element: HTMLElement) => element.isConnected && element.getClientRects().length &&
     element.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
@@ -65,7 +88,9 @@ function inPage(action: SpaceAction, origin: string, hidden: boolean, prefix: st
   const nodes = new Map<string, HTMLElement>();
   state.spaceNodes = nodes;
   const controls = [];
-  for (const el of document.querySelectorAll<HTMLElement>('a[href],button,input,textarea,[role=button],[role=link],[contenteditable]:not([contenteditable=false])')) {
+  const editors = document.querySelectorAll<HTMLElement>('rich-textarea [contenteditable=true], [contenteditable=true][role=textbox],button.send-button,button[aria-label="Send message"],button[aria-label="发送消息"]');
+  const elements = document.querySelectorAll<HTMLElement>('a[href],button,input,textarea,[role=button],[role=link],[contenteditable]:not([contenteditable=false])');
+  for (const el of new Set([...editors, ...elements])) {
     if (!safe(el)) continue;
     const ref = prefix + "-" + (nodes.size + 1);
     nodes.set(ref, el);
@@ -73,12 +98,33 @@ function inPage(action: SpaceAction, origin: string, hidden: boolean, prefix: st
     controls.push({ ref, role: el.getAttribute("role") || (el.isContentEditable ? "textbox" : el.localName), label: label.trim().slice(0, 140) });
     if (nodes.size >= 100) break;
   }
-  return { title: document.title.slice(0, 200), text: document.body?.innerText.slice(0, 16000) ?? "", controls };
+  const answers = document.querySelectorAll<HTMLElement>("model-response, [data-message-author-role=assistant]");
+  const latest = answers[answers.length-1];
+  const reply = latest && {
+    text: (latest.querySelector<HTMLElement>("message-content, .markdown") || latest).innerText.trim().slice(-16000),
+    count: answers.length,
+    streaming: latest.matches('[aria-busy=true]') || !!document.querySelector('button.stop-button,button[aria-label="Stop response"],button[aria-label="停止回答"],button[data-testid="stop-button"]'),
+  };
+  return { title: document.title.slice(0, 200), text: document.body?.innerText.slice(0, 16000) ?? "", controls, reply };
 }
 
 export class BackgroundPage {
   private constructor(private cdp: CdpConnection, private target: string, private session: string,
-    private headless: boolean, private origin: string) {}
+    private headless: boolean, private origin: string, private borrowed = false) {}
+
+  static async attach(ws: string, tabId: string) {
+    const cdp = await openCdp(ws, 10000);
+    try {
+      const target = choices(ws, (await cdp.send("Target.getTargets")).targetInfos).find(t => t.choice.tabId === tabId);
+      if (!target) throw new SpaceError("标签已关闭或网址已改变，请重新列出标签");
+      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId:target.targetId, flatten:true });
+      if (!sessionId) throw new SpaceError("无法连接所选标签");
+      const { targetInfo } = await cdp.send("Target.getTargetInfo", { targetId:target.targetId });
+      if (choices(ws,[targetInfo])[0]?.choice.tabId !== tabId) throw new SpaceError("所选标签已变化");
+      const {origin} = target.choice;
+      return { origin, page:new BackgroundPage(cdp,target.targetId,sessionId,false,origin,true) };
+    } catch(error) { cdp.close(); throw error; }
+  }
 
   static async create(ws: string, headless: boolean, origin: string): Promise<BackgroundPage> {
     const cdp = await openCdp(ws, 15000);
@@ -101,6 +147,7 @@ export class BackgroundPage {
   }
 
   async navigate(url: string) {
+    if (this.borrowed) throw new SpaceError("不能重定向接入的标签");
     const loaded = this.cdp.once("Page.domContentEventFired", this.session);
     loaded.catch(() => {});
     const response = await this.cdp.send("Page.navigate", { url }, this.session);
@@ -116,7 +163,7 @@ export class BackgroundPage {
     const { executionContextId } = await send("Page.createIsolatedWorld", {
       frameId: frameTree.frame.id, worldName: "aliasmode-space-" + this.target,
     });
-    const args = [action, this.origin, this.headless, crypto.randomUUID()].map(value => ({ value }));
+    const args = [action, this.origin, this.headless || this.borrowed, crypto.randomUUID()].map(value => ({ value }));
     const { result, exceptionDetails } = await send("Runtime.callFunctionOn", {
       executionContextId, functionDeclaration: inPage.toString(), arguments: args, returnByValue: true,
     });
@@ -128,7 +175,7 @@ export class BackgroundPage {
   async reveal() { await this.cdp.send("Target.activateTarget", { targetId: this.target }); }
   async dispose(keep: boolean) {
     try {
-      if (!keep) {
+      if (!keep && !this.borrowed) {
         const { targetInfos } = await this.cdp.send("Target.getTargets");
         const pages = targetInfos.filter((t: {type:string}) => t.type === "page");
         if (pages.some((t: {targetId:string}) => t.targetId === this.target)) {

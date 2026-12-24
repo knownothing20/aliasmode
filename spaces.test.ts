@@ -18,6 +18,17 @@ function fixture() {
   const spaces = new Spaces({
     profiles: () => Array.from({ length:10 }, (_, i) => ({id:String(i), name:"Profile "+i, running:i !== 9})),
     current: () => hooks.current,
+    tabs:async () => [{tabId:"a".repeat(64),title:"Example",origin:"https://example.test"}],
+    attach:async (id,tabId) => {
+      log.push("attach "+id);
+      if (tabId !== "a".repeat(64)) throw Error("stale");
+      return {origin:"https://example.test",page:{
+        async navigate() { throw Error("unexpected navigation"); },
+        async reveal() { log.push("reveal "+id); },
+        async dispose(keep) { log.push((keep ? "keep " : "close ")+id); },
+        async perform() { return {title:id,text:"fixture",controls:[]}; },
+      }};
+    },
     acquire: async (id) => {
       await hooks.acquire;
       return { ws:id, headless:id === "9", async release() { log.push("release "+id); } };
@@ -46,6 +57,41 @@ test("URL guard rejects credentials, unsafe schemes and malformed input", () => 
   for (const value of ["file:///tmp", "javascript:alert(1)", "https://me:pw@example.test/", "xxx", null])
     expect(() => spaceUrl(value)).toThrow();
   expect(spaceUrl(url).href).toBe(url);
+});
+
+test("tab selection never launches a closed profile and disconnect leaves existing page open", async () => {
+  const {spaces,log}=fixture();
+  const tabId="a".repeat(64);
+  await expect(spaces.request("tabs",{profileId:"9"})).rejects.toThrow();
+  await expect(spaces.request("attach",{profileId:"9",tabId,allowLaunch:true})).rejects.toThrow();
+  await expect(spaces.request("attach",{profileId:"0",tabId:""})).rejects.toThrow();
+  expect(log).toEqual([]);
+  const result=await spaces.request("attach",{profileId:"0",tabId}) as {tasks:SpaceView[]};
+  await Bun.sleep(0);
+  expect(spaces.list()[0]?.existingTab).toBe(true);
+  await spaces.request("stop",{id:result.tasks[0]!.id});
+  expect(log).toEqual(["attach 0","keep 0","release 0"]);
+});
+
+test("idle timeout detaches from existing tab without activating or closing it",async()=>{
+  const {spaces,log}=fixture();
+  await spaces.request("attach",{profileId:"0",tabId:"a".repeat(64)});
+  await Bun.sleep(0);
+  spaces.tick(Date.now()+1801000);
+  await Bun.sleep(0);
+  expect(log).toEqual(["attach 0","keep 0","release 0"]);
+});
+
+test("bad wait parameters never cause a click, pause interrupts a wait",async()=>{
+  const {spaces,log,start}=fixture();
+  const task=await start();
+  await expect(spaces.request("click",{...task,ref:"element-0",waitFor:"bad"})).rejects.toThrow();
+  expect(log).not.toContain("click 0");
+  const info=await spaces.request("inspect",task) as {versions:{page:string}};
+  const wait=spaces.request("wait",{...task,mode:"page",after:info.versions.page});
+  await spaces.request("pause",task);
+  expect(await wait).toMatchObject({stable:false,task:{status:"paused"}});
+  expect(spaces.list()[0]?.status).toBe("paused");
 });
 
 test("batch admission is atomic, limited and closed profiles require consent", async () => {
