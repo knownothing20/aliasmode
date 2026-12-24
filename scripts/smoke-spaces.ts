@@ -1,0 +1,156 @@
+// Opt-in, isolated local integration test. No use of normal user data.
+import { strict as assert } from "node:assert";
+import { join, basename } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { serveDashboard } from "../web.ts";
+import { statePaths } from "../paths.ts";
+import { ALIASMODE_VERSION } from "../version.ts";
+import { openCdp } from "../cdp.ts";
+
+const base = process.env.AM_SPACE_ROOT!;
+const chrome = process.env.AM_SPACE_CHROME!;
+assert(base && /^leon-work-[0-9a-f]{32}$/.test(basename(base)) && chrome);
+const root = mkdtempSync(join(base,"space-"));
+const site = Bun.serve({ hostname:"127.0.0.1", port:0, fetch() {
+  return new Response(`<title>Local fixture</title><label>Title<input placeholder="Title"></label>
+    <button onclick="document.querySelector('p').textContent=document.querySelector('input').value">Preview</button>
+    <p>Empty</p><input type="password"><input autocomplete="one-time-code">
+    <div contenteditable="true" aria-label="Draft">replace me</div>`,{headers:{"content-type":"text/html"}});
+}});
+const endpoints = new Map<string,string>();
+const profiles = ["one","two"].map(id => ({id,name:id,chromiumRuntime:"aliasmode"}));
+const kids: ReturnType<typeof Bun.spawn>[] = [];
+async function launch(id: string) {
+  const path = join(root,id);
+  const proc = Bun.spawn([chrome, "--user-data-dir="+path, "--remote-debugging-port=0","--headless=new",
+    "--no-first-run","--no-default-browser-check","--disable-background-networking","--disable-component-update",
+    "--disable-sync","--disable-extensions","--disable-background-mode","--proxy-server=http://127.0.0.1:1",
+    "--proxy-bypass-list=127.0.0.1","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1","about:blank"],{ stdout:"ignore",stderr:"ignore",windowsHide:true });
+  kids.push(proc);
+  for (let i=0;i<100;i++) {
+    await Bun.sleep(100);
+    const port = await Bun.file(join(path,"DevToolsActivePort")).text().catch(()=>"");
+    if (!port.includes("/devtools/browser/")) continue;
+    const [number,suffix] = port.trim().split(/\r?\n/);
+    const ws = "ws://127.0.0.1:"+number+suffix;
+    endpoints.set(id,ws);
+    return {ws,port:Number(number)};
+  }
+  throw new Error("Isolated Chromium did not start");
+}
+async function close(id: string) {
+  const connection = await openCdp(endpoints.get(id)!,4000);
+  try { await connection.send("Browser.close"); } finally {connection.close();}
+  endpoints.delete(id);
+  return true;
+}
+const generation = "d".repeat(64);
+const nonce = crypto.randomUUID().replaceAll("-","").repeat(2);
+const dashboard = serveDashboard({ port:0, hostname:"127.0.0.1", paths:statePaths(root),
+  appConfig:{read:()=>({mode:"local"})} as any,
+  launcher:{certifiedActive:async (id:string)=>endpoints.has(id),
+    start:async (id:string,_urls:string[],opts:any)=>{assert.equal(opts.headless,true);return launch(id);},
+    stop:close} as any,
+  store:{listAgentTemporary:()=>[],listProfiles:()=>profiles,getProfile:(id:string)=>profiles.find(p=>p.id===id),
+    getLaunch:(id:string)=>endpoints.has(id)?{ws:endpoints.get(id),headless:true}:null} as any,
+  health:{version:ALIASMODE_VERSION,instance:generation} as any,agentNonce:nonce,log:()=>{},
+});
+const descriptor = join(root,"test-runtime.json");
+const fixture = { protocol:"aliasmode-runtime-v1",appVersion:ALIASMODE_VERSION,generation,nonce,
+  port:dashboard.port,desktopPid:process.pid,sidecarPid:process.pid,desktopStartedAt:"100",readiness:"local",createdAt:Date.now() };
+const mcp = new Client({name:"local-smoke",version:"1"});
+const call = async (op:string,args:Record<string,unknown>={}) => {
+  const result = await mcp.callTool({name:"space_"+op,arguments:args});
+  const body = (result.content as {text:string}[])[0]!.text;
+  if(result.isError) throw new Error(body);
+  return JSON.parse(body);
+};
+async function ui(op:string,id:string) {
+  const response = await fetch("http://127.0.0.1:"+dashboard.port+"/ui/api/scripts/spaces",{
+    method:"POST",headers:{authorization:"Bearer "+nonce,"content-type":"application/json"},body:JSON.stringify({op,id})});
+  const data = await response.json() as any;
+  assert.equal(data.ok,true,JSON.stringify(data));
+  return data.result;
+}
+try {
+  await Bun.write(descriptor,JSON.stringify(fixture));
+  const api = "http://127.0.0.1:"+dashboard.port+"/ui/api/scripts/spaces";
+  const req = { method:"POST", body:JSON.stringify({op:"list"}) };
+  assert.equal((await fetch(api,req)).status,401);
+  assert.equal((await fetch(api,{...req,headers:{"content-type":"application/json",
+    authorization:"Bearer "+nonce,origin:"https://example.test"}})).status,403);
+  console.log("PASS missing authorization and cross-origin requests rejected");
+  const command = process.env.AM_SPACE_MCP || process.execPath;
+  const args = process.env.AM_SPACE_MCP ? ["spaces"] : ["agent/aliasmode-mcp.ts","spaces"];
+  const transport = new StdioClientTransport({command,args,env:{ALIASMODE_RUNTIME_DESCRIPTOR:descriptor,
+    APPDATA:process.env.APPDATA!,LOCALAPPDATA:process.env.LOCALAPPDATA!,PATH:process.env.PATH!,SystemRoot:process.env.SystemRoot!}});
+  await mcp.connect(transport);
+  assert.equal((await mcp.listTools()).tools.length,8);
+  assert.equal((await call("list")).profiles.length,2);
+  const preset = async (params:object) => (await fetch(api,{...req,headers:{"content-type":"application/json",
+    authorization:"Bearer "+nonce},body:JSON.stringify(params)})).json() as Promise<any>;
+  const item = {op:"save",profileIds:["one","two"],interval:5,url:site.url.href};
+  assert.equal((await preset({...item,url:item.url+"?token=test"})).ok,false);
+  assert.equal((await preset(item)).ok,true);
+  const stored = (await ui("list","")).presets;
+  assert.equal(stored.length,1);
+  assert.equal(stored[0].interval,5);
+  assert.equal((await call("list")).presets,undefined);
+  assert.equal((await preset({op:"forget",id:stored[0].id})).ok,true);
+  assert.deepEqual((await ui("list","")).presets,[]);
+  console.log("PASS local template save, list, forget and query guard");
+  console.log("PASS stdio -> authenticated runtime -> local profile discovery");
+  await launch("one");
+  const original = await openCdp(endpoints.get("one")!,5000);
+  const before = (await original.send("Target.getTargets")).targetInfos.filter((t:any)=>t.type==="page");
+  assert(before.length);
+  const { tasks } = await call("start",{profileIds:["one","two"],url:site.url.href,allowLaunch:true});
+  assert.equal(tasks.length,2);
+  for (let n=0;n<150;n++) {
+    const {tasks: current} = await call("list");
+    if(current.every((t:any)=>t.status!=="starting")) {assert(current.every((t:any)=>t.status==="ready"),JSON.stringify(current));break;}
+    await Bun.sleep(100);
+  }
+  for (const {id,profileId} of tasks) {
+    const snapshot = (await call("inspect",{id})).snapshot;
+    assert.equal(snapshot.title,"Local fixture");
+    await call("fill",{id,ref:snapshot.controls[0].ref,text:"sample-"+profileId});
+    await assert.rejects(call("click",{id,ref:snapshot.controls[1].ref}));
+    const next = (await call("read",{id})).snapshot;
+    await call("click",{id,ref:next.controls[1].ref});
+    const edited = (await call("read",{id})).snapshot;
+    assert(edited.text.includes("sample-"+profileId));
+    assert.equal(edited.controls.length,3);
+    assert.equal(edited.controls[2].role,"textbox");
+    await call("fill",{id,ref:edited.controls[2].ref,text:"中文草稿-"+profileId});
+    const draft = (await call("read",{id})).snapshot.text;
+    assert(draft.includes("中文草稿-"+profileId) && !draft.includes("replace me"));
+    await ui("pause",id);
+    await assert.rejects(call("read",{id}));
+    assert.equal((await ui("resume",id)).task.status,"ready");
+  }
+  console.log("PASS concurrent tabs, isolated actions, stale ref refusal, dashboard pause/resume");
+  await Promise.all(tasks.map((t:any)=>call("stop",{id:t.id})));
+  assert.equal((await call("list")).tasks.length,0);
+  assert.equal(endpoints.has("two"),false);
+  assert(endpoints.has("one"));
+  const after = (await original.send("Target.getTargets")).targetInfos.filter((t:any)=>t.type==="page");
+  assert.deepEqual(after.map((t:any)=>t.targetId),before.map((t:any)=>t.targetId));
+  original.close();
+  console.log("PASS original tab preserved and only owned headless process closed");
+} finally {
+  await mcp.close().catch(()=>{});
+  await dashboard.stopScripts();
+  await dashboard.stop(true);
+  await site.stop(true);
+  for (const id of endpoints.keys()) await close(id).catch(()=>{});
+  for (const kid of kids) {
+    await Promise.race([kid.exited,Bun.sleep(3000)]);
+    if (kid.exitCode===null) kid.kill();
+    await kid.exited;
+  }
+  // Do not leave even short-lived test authorization material in the fixture.
+  await Bun.write(descriptor,"{}");
+}

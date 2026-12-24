@@ -209,7 +209,7 @@ export async function connectOverCDP(ws: string): Promise<string> {
   });
 }
 
-interface CdpConnection {
+export interface CdpConnection {
   send(method: string, params?: object, sessionId?: string): Promise<any>;
   on(method: string, sessionId: string | undefined, listener: (params: any) => void): () => void;
   once(method: string, sessionId: string | undefined): Promise<any>;
@@ -217,13 +217,13 @@ interface CdpConnection {
 }
 
 /** A raw CDP connection from this process: no Node worker, and it attaches to no tab by itself. */
-async function openCdp(endpoint: string, timeout: number): Promise<CdpConnection> {
+export async function openCdp(endpoint: string, timeout: number): Promise<CdpConnection> {
   const url = /^https?:/.test(endpoint)
     ? (await (await fetch(new URL("/json/version", endpoint), { signal: AbortSignal.timeout(timeout) })).json() as any).webSocketDebuggerUrl
     : endpoint;
   const socket = new WebSocket(url);
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("CDP connection timed out")), timeout);
+    const timer = setTimeout(() => { reject(new Error("CDP connection timed out")); socket.close(); }, timeout);
     socket.onopen = () => { clearTimeout(timer); resolve(); };
     socket.onerror = () => { clearTimeout(timer); reject(new Error("CDP connection failed")); };
   });
@@ -250,7 +250,7 @@ async function openCdp(endpoint: string, timeout: number): Promise<CdpConnection
       const id = ++lastId;
       const reply = new Promise<any>((resolve, reject) => calls.set(id, { resolve, reject }));
       socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-      return within(reply, method);
+      return within(reply, method).finally(() => calls.delete(id));
     },
     on(method, sessionId, listener) {
       const filtered = (message: any) => { if (message.method === method && message.sessionId === sessionId) listener(message.params); };

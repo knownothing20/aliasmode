@@ -319,6 +319,7 @@ async function setup(args: string[]): Promise<unknown> {
 
 async function main(argv: string[]): Promise<void> {
   const [command = "serve", ...args] = argv;
+  if (command === "spaces") return (await import("./space-host.ts")).serveSpaces();
   if (command === "serve") return await serve();
   if (command === "version") {
     process.stdout.write(`${JSON.stringify({ ok: true, result: { version: VERSION } })}\n`);

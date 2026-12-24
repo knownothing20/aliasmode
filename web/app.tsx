@@ -11,6 +11,7 @@ import "./agent.css";
 import "./support.css";
 import "./community.css";
 import { AgentHost } from "./agent.tsx";
+import { SpacesPage } from "./spaces.tsx";
 import { TelegramPrompt, telegramGroup, useTelegramPrompt } from "./community.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage, ProxyMoved, changeProxyIp, newExitText, proxyProblemCount, ProxyToolsError, proxyRequest, useProxyAutoCheck, type ProxyFilter } from "./proxies.tsx";
@@ -1613,7 +1614,8 @@ function App() {
   // "profiles" is the roster; "settings" replaces it in the same content area
   // rather than opening a dialog — Settings outgrew a modal. New profile and
   // Edit stay dialogs: short forms, and a page felt like too much ceremony.
-  const [view, setView] = useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent">("profiles");
+  const [view, setView] = useState<keyof typeof PAGE_TITLES | "spaces">("profiles");
+  const spacesLabel = language.startsWith("zh") ? "AI 工作空间" : "AI Spaces";
   const [scriptRunOpen, setScriptRunOpen] = useState(false);
   const [scriptRunProfiles, setScriptRunProfiles] = useState<UiProfile[]>([]);
   const [showCreate, setShowCreate] = useState(false);
@@ -4746,6 +4748,9 @@ function App() {
             <Icon name="profiles" /><span className="navlabel">{t("All profiles")}</span>
             <span className="cnt">{profiles.length}</span>
           </button>
+          {localDesktop && !appMode?.legacyRemote && <button type="button" className={`navitem${view === "spaces" ? " active" : ""}`} data-tip={spacesLabel} title={spacesLabel} onClick={() => setView("spaces")}>
+            <Icon name="sync" /><span className="navlabel">{spacesLabel}</span>
+          </button>}
           <button type="button" className={`navitem${view === "agent" ? " active" : ""}`} data-tip={t("Agent")} title={t("Agent")} onClick={() => setView("agent")}>
             <Icon name="agent" /><span className="navlabel">{t("Agent")}</span>
           </button>
@@ -4956,7 +4961,7 @@ function App() {
                 </KeyedFragment>
               ))}
           </nav>
-        ) : <h1>{t(PAGE_TITLES[view])}</h1>}
+        ) : <h1>{view === "spaces" ? spacesLabel : t(PAGE_TITLES[view])}</h1>}
         {/* The Agent page puts the open chat's title here. */}
         {view === "agent" && <span id="agent-head-slot" className="head-slot" />}
         {view === "profiles" && loaded && (
@@ -5225,6 +5230,9 @@ function App() {
           <button className="btn primary tip" data-tip={t("Open selected browsers")} disabled={!selected.size} onClick={openSelected}>
             <Icon name="play" className="sm" />{t("Open")}
           </button>
+          {localDesktop && !appMode?.legacyRemote && <button className="btn" type="button" onClick={() => setView("spaces")}>
+            <Icon name="sync" className="sm" />{spacesLabel}
+          </button>}
           {selectedRunning && (
           <button className="btn solid-danger tip" data-tip={t("Close selected browsers")} onClick={closeSelected}>
             <Icon name="power" className="sm" />{t("Close")}
@@ -5663,6 +5671,8 @@ function App() {
           </span>
         </footer>
       </div>
+      ) : view === "spaces" && localDesktop && !appMode?.legacyRemote ? (
+      <SpacesPage initial={selected} zh={language.startsWith("zh")} onScripts={() => setView("scripts")} />
       ) : view === "scripts" ? (
       <ScriptsPage onViewRun={() => setScriptRunOpen(true)} onAskAgent={sendToAgent} profiles={profiles} />
       ) : view === "extensions" ? (
@@ -6272,7 +6282,7 @@ function App() {
       </div>
       ) : null}
       {/* Every page has a bottom bar: the Agent button gets a fixed slot there and never covers a page control. */}
-      {(view === "proxies" || view === "scripts" || view === "extensions" || view === "services" || view === "trash" || view === "settings") && (
+      {(view === "spaces" || view === "proxies" || view === "scripts" || view === "extensions" || view === "services" || view === "trash" || view === "settings") && (
         <footer className="statusbar">
           <span className="stat"><b>{profiles.length}</b> {t("profiles")}</span>
           <span className="stat"><StatusDot running={runningCount > 0} /><b>{runningCount}</b> {t("running")}</span>

@@ -285,6 +285,7 @@ export async function discoverRuntime(options = {}) {
       return { client, descriptor };
     } catch (error) {
       lastError = error instanceof Error ? error : lastError;
+      if (options.autoLaunch === false) throw new Error("请先手动打开 AliasMode 单窗口版并使用本地模式");
       if (launched?.exitCode !== null && launched?.exitCode !== undefined) {
         throw new Error(`AliasMode desktop exited before runtime readiness with code ${launched.exitCode}`);
       }

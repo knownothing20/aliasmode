@@ -767,8 +767,11 @@ test("the dashboard typeface is bundled, never fetched at runtime", () => {
   expect(notice).toContain("Inter typeface");
 });
 
-test("New profile and Edit are instant dialogs; Scripts, Settings and Extensions are pages", () => {
-  expect(app).toContain('useState<"profiles" | "scripts" | "settings" | "extensions" | "proxies" | "trash" | "services" | "agent">("profiles")');
+test("New profile and Edit are instant dialogs; AI Spaces is a local desktop page", () => {
+  expect(app).toContain('useState<keyof typeof PAGE_TITLES | "spaces">("profiles")');
+  expect(app).toContain('view === "spaces" && localDesktop && !appMode?.legacyRemote');
+  expect(app).toContain("<SpacesPage initial={selected}");
+  expect(app.match(/setView\("spaces"\)/g)).toHaveLength(2);
   expect(app).toContain("const [showCreate, setShowCreate] = useState(false);");
   expect(app).toContain('aria-labelledby="create-profile-title"');
   expect(app).toContain('aria-labelledby="edit-profile-title"');

@@ -1209,6 +1209,12 @@ export interface ScriptLibraryInfo {
   publicationDefaults?: { authorName: string };
 }
 
+export async function spaceRequest<T>(op: string, input: Record<string, unknown> = {}): Promise<T> {
+  return (await scriptRequest("/ui/api/scripts/spaces", {
+    method: "POST", body: JSON.stringify({ ...input, op }),
+  }, "AI Spaces")).result as T;
+}
+
 export async function fetchScriptLibraryInfo(): Promise<ScriptLibraryInfo> {
   const body = await scriptRequest("/ui/api/scripts");
   if (!Array.isArray(body.scripts)) {

@@ -50,6 +50,7 @@ export interface AgentControlResponse {
 }
 
 export interface AgentControlDeps {
+  spaces?: import("./spaces.ts").Spaces;
   launcher: Launcher;
   store: ProfileStore;
   admission: LifecycleAdmissionController;
@@ -234,6 +235,10 @@ export class AgentControlSession {
 
   private async dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
     switch (method) {
+      case "spaces.request": {
+        if (!this.deps.spaces) throw agentError("unavailable", "AI Spaces require the local desktop app");
+        return this.deps.spaces.request(stringParam(params, "op"), params);
+      }
       case "profiles.list":
         return { profiles: await this.listProfiles() };
       case "profiles.replaceProxies":

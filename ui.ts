@@ -639,7 +639,7 @@ function legalAcceptanceIsCurrent(legal: {
 }
 
 export interface UiRuntimeOptions {
-  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; scheduler?: Scheduler; nonce: string; python?: PythonRuntime };
+  scripts?: { library: ScriptLibrary; runner: ScriptSupervisor; scheduler?: Scheduler; nonce: string; python?: PythonRuntime; spaces?: import("./spaces.ts").Spaces };
   /** The in-app AI agent; desktop only, authorized like scripts. */
   agent?: AgentRunner;
   synchronizer?: Synchronizer;
@@ -692,6 +692,16 @@ export async function handleUiRequest(
       if (rejected) return rejected;
     }
     try {
+      if (pathname === "/ui/api/scripts/spaces" && req.method === "POST") {
+        if (!scripts.spaces) return noStoreJson({ ok: false, error: "AI Spaces require local mode" }, 409);
+        const input = await req.json();
+        if (!input || typeof input.op !== "string") throw new ScriptError("Missing space operation");
+        try {
+          return noStoreJson({ ok: true, result: await scripts.spaces.request(input.op, input, true) });
+        } catch (error) {
+          return noStoreJson({ ok: false, error: msg(error) }, 409);
+        }
+      }
       if (pathname === "/ui/api/scripts/run") {
         if (req.method === "GET") {
           const runId = new URL(req.url).searchParams.get("runId") ?? undefined;

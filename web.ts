@@ -33,6 +33,7 @@ import {
 } from "./server.ts";
 import { handleUiRequest, type UiHealthMetadata } from "./ui.ts";
 import { ScriptLibrary, ScriptSupervisor, prefetchPythonFor } from "./scripts.ts";
+import { desktopSpaces } from "./spaces.ts";
 import { Scheduler } from "./scheduler.ts";
 import { Synchronizer } from "./synchronizer.ts";
 import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownModelChat, ownModelList, spawnMcpHelper } from "./agent-runner.ts";
@@ -321,12 +322,15 @@ export function serveDashboard(opts: DashboardServerOptions) {
     root: opts.paths!.root, library, launcher, store, admission, python,
     remote: opts.remote, cloudBrowser: opts.cloudBrowser, cloudConnection: opts.cloudConnection, log,
   }) : undefined;
-  const scriptBusy = (profileId: string) => runner?.usesProfile(profileId) ?? false;
+  const spaces = agentNonce && runner && opts.paths && runtimeMode === "local" && !opts.remote && !opts.cloudBrowser
+    ? desktopSpaces(agentControlDeps, opts.paths.root) : undefined;
+  agentControlDeps.spaces = spaces;
+  const scriptBusy = (profileId: string) => !!(runner?.usesProfile(profileId) || spaces?.busy(profileId));
   const automationOpts = { ...opts, scriptBusy };
   const scheduler = library && runner ? new Scheduler({ root: opts.paths!.root, runner, scope: () => library.scope(), isOpen: opts.remote ? undefined : (id) => launcher.certifiedActive(id), log }) : undefined;
   scheduler?.start();
   const synchronizer = new Synchronizer({ launch: (id) => store.getLaunch(id), log });
-  const scripts = library && agentNonce && runner ? { library, nonce: agentNonce, python, runner, scheduler } : undefined;
+  const scripts = library && agentNonce && runner ? { library, nonce: agentNonce, python, runner, scheduler, spaces } : undefined;
   // The hub and the in-process host share this object, so they see the runner set here.
   if (scripts) agentControlDeps.scripts = scripts;
   // The desktop app drives browsers through its packaged `aliasmode-mcp` helper; a source checkout
@@ -481,6 +485,6 @@ export function serveDashboard(opts: DashboardServerOptions) {
   log(`dashboard + API on http://${hostname}:${server.port}  (UI at /, AliasMode Local API under /api; AdsPower-compatible)`);
   return Object.assign(server, {
     scriptBusy,
-    stopScripts: () => Promise.all([scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown(), synchronizer.stop()]).then(() => {}),
+    stopScripts: () => Promise.all([spaces?.shutdown(), scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown(), synchronizer.stop()]).then(() => {}),
   });
 }
