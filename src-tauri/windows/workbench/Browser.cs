@@ -71,6 +71,7 @@ namespace AliasMode.Workbench {
         [DllImport("kernel32")] internal static extern bool GetProcessTimes(SafeProcessHandle handle, out long created,
             out long exited, out long kernel, out long user);
         [DllImport("user32")] internal static extern IntPtr SetFocus(IntPtr hwnd);
+        [DllImport("user32")] internal static extern IntPtr GetActiveWindow();
         [DllImport("user32")] internal static extern IntPtr GetFocus();
         [DllImport("user32")] internal static extern bool IsChild(IntPtr parent, IntPtr child);
         [DllImport("shell32", CharSet=CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string command, out int count);
@@ -322,11 +323,38 @@ namespace AliasMode.Workbench {
             }
         }
 
-        internal void Attach(Form parent) {
+        // Chromium is a native child of another process. WinForms does not
+        // track it as ActiveControl. A click can reach the page while the
+        // keyboard still belongs to a strip button or another pane.
+        private sealed class Viewport : Panel {
+            internal Action Pressed;
+            protected override void WndProc(ref Message m) {
+                base.WndProc(ref m);
+                if (m.Msg != 0x0210 || Pressed == null) return; // WM_PARENTNOTIFY
+                int kind = (int)(m.WParam.ToInt64() & 0xffff);
+                if (kind == 0x201 || kind == 0x204 || kind == 0x207 || kind == 0x246)
+                    Pressed();
+            }
+        }
+
+        internal bool CanReceiveInput {
+            get { return Attached && Alive && viewport != null && viewport.Visible &&
+                Native.GetParent(Window) == host && Native.IsWindowVisible(Window); }
+        }
+
+        internal bool HasInputFocus {
+            get {
+                IntPtr focused = Native.GetFocus();
+                return focused == Window || Native.IsChild(Window, focused);
+            }
+        }
+
+        internal void Attach(Desk parent) {
             if (!Attached) Prepare();
             if (viewport != null || !Alive || Native.GetParent(Window) != IntPtr.Zero)
                 throw new InvalidOperationException("窗口归属已变化。");
-            viewport = new Panel { Visible = false, TabStop = false, BackColor = parent.BackColor };
+            viewport = new Viewport { Visible = false, TabStop = false, BackColor = parent.BackColor,
+                Pressed = () => parent.FocusPane(this) };
             parent.Controls.Add(viewport);
             host = viewport.Handle;
             Native.Style(Window, StyleIndex, (style & ~Frame) | Child);

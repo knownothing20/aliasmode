@@ -13,6 +13,7 @@ namespace AliasMode.Workbench {
     internal static class Smoke {
         [DllImport("user32")] static extern bool EnumChildWindows(IntPtr hwnd, Native.Visitor visit, IntPtr data);
         [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32")] static extern IntPtr SendMessageW(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
         [DllImport("kernel32")] static extern uint GetCurrentThreadId();
         [DllImport("kernel32", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(
             Microsoft.Win32.SafeHandles.SafeProcessHandle process, uint flags, System.Text.StringBuilder path, ref int length);
@@ -29,6 +30,78 @@ namespace AliasMode.Workbench {
                 && name.ToString() == expected && expected.StartsWith("AliasModeTest_"), "Wrong desktop for isolated run");
         }
 
+        [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int len);
+        [DllImport("user32")] static extern bool SetKeyboardState(byte[] state);
+        [DllImport("user32")] static extern bool GetKeyboardState(byte[] state);
+        static string InputUrl() {
+            if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) return "about:blank";
+            // Handle shortcuts in the fixture, never touching the interactive
+            // desktop's clipboard. Only report results from these disposable tabs.
+            string html = "<meta charset=utf-8><style>body{margin:0}textarea{width:100%;height:100%}</style><textarea id=t autofocus></textarea>" +
+                "<script>let keys='',buffer='';function report(){document.title='probe-'+Number(document.hasFocus())+'-'+Number(document.activeElement===t)+'-'+t.value+'-'+keys+'-'+t.value.split('b').length+'end'}" +
+                "onkeydown=e=>{if(e.ctrlKey){e.preventDefault();keys+=e.keyCode;if(e.keyCode===67)buffer=t.value;if(e.keyCode===86)t.value+=buffer}report()};" +
+                "onfocus=onblur=t.oninput=report;setInterval(report,80);report()</script>";
+            return "data:text/html;base64," + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(html));
+        }
+        static string ReadTitle(IntPtr h) {
+            var s = new System.Text.StringBuilder(250);
+            GetWindowText(h, s, s.Capacity);
+            return s.ToString();
+        }
+        static void WaitForTitle(IntPtr h, string value) {
+            var timer = Stopwatch.StartNew();
+            do {
+                Pump(60);
+                if (ReadTitle(h).Contains(value)) return;
+            } while (timer.ElapsedMilliseconds < 2500);
+            throw new InvalidOperationException("Expected " + value + ", got " + ReadTitle(h));
+        }
+        static void Key(IntPtr dest, int key, int scan) {
+            int flags = (scan << 16) | 1;
+            Require(Native.PostMessageW(dest, 0x100, new IntPtr(key), new IntPtr(flags)) &&
+                Native.PostMessageW(dest, 0x101, new IntPtr(key), new IntPtr(flags | unchecked((int)0xC0000000))), "Test key delivery failed");
+        }
+        static void Probe(Browser browser) {
+            if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) return;
+            var h = browser.Window;
+            ClickInput(browser);
+            WaitForTitle(h, "probe-1-1--");
+            var dest = Native.GetFocus();
+            Require(dest == h || Native.IsChild(h,dest), "Test input not focused");
+            Key(dest,65,0x1e);
+            WaitForTitle(h,"probe-1-1-a-");
+            Native.PostMessageW(dest, 0x102, new IntPtr('文'), new IntPtr(1));
+            WaitForTitle(h,"probe-1-1-a文-");
+            byte[] old = new byte[256];
+            Require(GetKeyboardState(old), "No test keyboard state");
+            byte[] held = new byte[256];
+            held[17]=held[162]=128;
+            try {
+                Require(SetKeyboardState(held), "Cannot set isolated test modifiers");
+                Key(dest,67,0x2e);
+                WaitForTitle(h,"a文-67");
+                Key(dest,86,0x2f);
+                WaitForTitle(h,"probe-1-1-a文a文-6786");
+            } finally { SetKeyboardState(old); }
+            Console.WriteLine("PASS {0} typed Latin + Unicode, page-local Ctrl+C and Ctrl+V", browser.Id);
+        }
+        static void ClickInput(Browser browser) {
+            // A posted mouse message on an isolated desktop bypasses the
+            // system-generated WM_PARENTNOTIFY that precedes a real press.
+            var h = browser.Window;
+            var xy = new IntPtr(350*65536+311);
+            SendMessageW(Native.GetParent(h),0x210,new IntPtr(0x201),xy);
+            Pump(40);
+            Native.PostMessageW(h,0x201,new IntPtr(1),xy);
+            Native.PostMessageW(h,0x202,IntPtr.Zero,xy);
+            Pump(200);
+        }
+        static void ProbeReturn(Browser browser, int count = 1) {
+            Require(browser.HasInputFocus, String.Format("Wrong target for {0}, focused={1} want={2} active={3} desk={4}",
+                browser.Id, Native.GetFocus(), browser.Window, Native.GetActiveWindow(), Native.GetParent(Native.GetParent(browser.Window))));
+            Key(Native.GetFocus(),66,0x30);
+            WaitForTitle(browser.Window,"-" + (count+1) + "end");
+        }
         static Process StartHost(string profiles) {
             return Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--test-pipe \"" + profiles + "\"") {
                 UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true
@@ -263,7 +336,7 @@ namespace AliasMode.Workbench {
                     string flags = "\"--user-data-dir=" + Path.Combine(profiles, "test" + i)
                         + "\" \"--aliasmode-window-label=" + new[] { "个人空间", "Studio", "研究笔记" }[i] + " · #" + (i+1) + " —\" --no-first-run --no-default-browser-check"
                         + " --disable-background-networking --disable-sync --disable-background-mode --disable-component-update --disable-extensions --log-level=3"
-                        + " --proxy-server=http://127.0.0.1:1 \"--host-resolver-rules=MAP * ~NOTFOUND\" --window-size=830,590 about:blank";
+                        + " --proxy-server=http://127.0.0.1:1 \"--host-resolver-rules=MAP * ~NOTFOUND\" --window-size=830,590 " + InputUrl();
                     if (i == 0) flags = "--restore-last-session " + flags;
                     var browser = Launch(flags);
                     processes.Add(browser);
@@ -327,6 +400,7 @@ namespace AliasMode.Workbench {
                     Pump(150);
                     var focus = Native.GetFocus();
                     Require(focus == windows[i].Window || Native.IsChild(windows[i].Window, focus), "Keyboard focus missed the selected profile");
+                    Probe(windows[i]);
                     for (int j = 0; j < 3; j++) {
                         Require(Native.GetParent(Native.GetParent(windows[j].Window)) == desk.Handle, "Parent mismatch");
                         Require(ExcludedFromTaskbar(windows[j].Window), "Docked browser can publish a taskbar button");
@@ -334,6 +408,29 @@ namespace AliasMode.Workbench {
                     }
                 }
                 Console.WriteLine("PASS reparent and switch through 3 tabs");
+                if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) {
+                    using (var other = new Form()) {
+                        other.Show();
+                        Pump(250);
+                        desk.Activate();
+                        Pump(450);
+                        ProbeReturn(windows[2]);
+                    }
+                    desk.SelectLayout(0,2);
+                    Pump(350);
+                    ClickInput(windows[1]);
+                    ProbeReturn(windows[1]);
+                    using (var other = new Form()) {
+                        other.Show();
+                        Pump(220);
+                        desk.Activate();
+                        Pump(350);
+                        ProbeReturn(windows[1], 2);
+                    }
+                    Console.WriteLine("PASS typing after host reactivation and pane change");
+                    desk.SelectLayout(2,1);
+                    Pump(300);
+                }
                 var inactive = windows[0].Window;
                 Native.Style(inactive, -20, (Native.GetWindowLongW(inactive, -20) & ~Native.ToolWindow) | Native.AppWindow);
                 Pump(780);
@@ -373,6 +470,11 @@ namespace AliasMode.Workbench {
                 desk.Append(windows[1]);
                 Pump(200);
                 Require(windows[1].Attached && Native.GetParent(Native.GetParent(windows[1].Window)) == desk.Handle, "Rejoin failed");
+                if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP"))) {
+                    ClickInput(windows[1]);
+                    ProbeReturn(windows[1], 3);
+                    Console.WriteLine("PASS typing after detach and rejoin");
+                }
                 Console.WriteLine("PASS individual detach and rejoin");
                 desk.ReleaseAll();
                 Pump(300);

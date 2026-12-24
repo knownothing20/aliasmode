@@ -73,6 +73,7 @@ namespace AliasMode.Workbench {
         private readonly ToolTip tips = new ToolTip { InitialDelay = 380, ReshowDelay = 100 };
         private readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer { Interval = 600 };
         private int active = 0, mode = 1;
+        private Browser inputPane;
         private bool ready, releasing;
         internal event Action CloseRequested;
         private readonly List<StripButton> tabs = new List<StripButton>();
@@ -149,6 +150,27 @@ namespace AliasMode.Workbench {
             }
         }
 
+        internal void FocusPane(Browser browser) {
+            if (!ready || releasing || WindowState == FormWindowState.Minimized ||
+                !items.Contains(browser) || !browser.CanReceiveInput) return;
+            inputPane = browser;
+            if (Native.GetActiveWindow() == Handle && !browser.HasInputFocus &&
+                !Native.IsHungAppWindow(browser.Window)) Native.SetFocus(browser.Window);
+        }
+
+        protected override void OnActivated(EventArgs args) {
+            base.OnActivated(args);
+            if (!ready || releasing) return;
+            // Wait for WinForms to finish restoring its managed toolbar.
+            // Never activate a background window or refocus a hidden pane.
+            BeginInvoke((Action)delegate {
+                if (!ready || releasing || items.Count == 0 || Native.GetActiveWindow() != Handle) return;
+                var target = items.FirstOrDefault(b => b.CanReceiveInput && b.HasInputFocus);
+                if (target == null) target = inputPane != null && inputPane.CanReceiveInput ? inputPane : items[active];
+                FocusPane(target);
+            });
+        }
+
         protected override void OnShown(EventArgs args) {
             base.OnShown(args);
             if (!ready) return;
@@ -198,6 +220,7 @@ namespace AliasMode.Workbench {
             mode = 1;
             MakeTabs();
             ArrangeSafely();
+            if (ready) FocusPane(items[active]);
         }
 
         internal bool ActivateProfile(string id) {
@@ -234,7 +257,7 @@ namespace AliasMode.Workbench {
             active = index;
             mode = layout;
             ArrangeSafely();
-            if (ready && items[active].Alive) Native.SetFocus(items[active].Window);
+            if (ready) FocusPane(items[active]);
         }
 
         private void ArrangeSafely() {
