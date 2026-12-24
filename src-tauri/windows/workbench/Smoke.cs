@@ -13,6 +13,61 @@ namespace AliasMode.Workbench {
     internal static class Smoke {
         [DllImport("user32")] static extern bool EnumChildWindows(IntPtr hwnd, Native.Visitor visit, IntPtr data);
         [DllImport("user32")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+        [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+        [DllImport("user32")] static extern IntPtr GetThreadDesktop(uint thread);
+        [DllImport("user32", CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(
+            IntPtr handle, int index, System.Text.StringBuilder name, int size, out int needed);
+
+        static void CheckDesktop() {
+            string expected = Environment.GetEnvironmentVariable("AM_TEST_DESKTOP");
+            if (String.IsNullOrEmpty(expected)) return;
+            int needed;
+            var name = new System.Text.StringBuilder(256);
+            Require(GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, name, 512, out needed)
+                && name.ToString() == expected && expected.StartsWith("AliasModeTest_"), "Wrong desktop for isolated run");
+        }
+
+        static Process StartHost(string profiles) {
+            return Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--test-pipe \"" + profiles + "\"") {
+                UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true
+            });
+        }
+
+        static void CheckCancelledClose() {
+            // A controlled stand-in for a Chromium beforeunload refusal. Do
+            // not click through any real site's confirmation prompt.
+            using (var first = new Form())
+            using (var second = new Form())
+            using (var separate = new Form()) {
+                first.Show();
+                second.Show();
+                separate.Show();
+                int pid = Process.GetCurrentProcess().Id;
+                var a = new Browser(first.Handle, pid, "first", "First");
+                var b = new Browser(second.Handle, pid, "second", "Second");
+                var c = new Browser(separate.Handle, pid, "other", "Other");
+                int attempts = 0;
+                second.FormClosing += delegate(object sender, FormClosingEventArgs args) {
+                    args.Cancel = ++attempts == 1;
+                };
+                using (var desk = new Desk(new List<Browser> { a, b, c })) {
+                    desk.Show();
+                    Pump(140);
+                    desk.SelectLayout(2, 1);
+                    desk.DetachActive();
+                    desk.SelectLayout(0, 1);
+                    Require(PostMessage(desk.Handle, 0x112, new IntPtr(0xF060), IntPtr.Zero), "SC_CLOSE failed");
+                    Pump(950);
+                    Require(!a.Alive && b.Alive && b.Attached && Native.IsWindowVisible(b.Window)
+                        && attempts == 1 && !desk.IsDisposed, "Cancelled browser was lost, hidden or retried");
+                    Require(c.Alive && !c.Attached && Native.GetParent(c.Window) == IntPtr.Zero, "Detached window was closed");
+                    desk.Close();
+                    Pump(350);
+                    Require(attempts == 2 && !b.Alive && desk.IsDisposed && c.Alive, "Explicit close retry failed");
+                }
+            }
+            Console.WriteLine("PASS cancelled close remains visible, no forced retry, detached browser untouched");
+        }
 
         static void CheckDocked(Process app, List<Process> engines, int expected) {
             var wait = Stopwatch.StartNew();
@@ -38,6 +93,33 @@ namespace AliasMode.Workbench {
                 if (group.Count == expected && visible == 1) return;
             } while (wait.Elapsed.TotalSeconds < 12);
             throw new InvalidOperationException("Expected " + expected + " engines, found " + total + ", visible " + shown);
+        }
+
+        static void ObserveLaunch(Process host, List<Process> engines) {
+            var engine = engines.Last();
+            var firstShow = new Dictionary<IntPtr, uint>();
+            var firstHide = new Dictionary<IntPtr, uint>();
+            Native.WindowEvent observe = delegate(IntPtr unused, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time) {
+                if (obj != 0 || child != 0) return;
+                var records = kind == 0x8002 ? firstShow : firstHide;
+                if (!records.ContainsKey(hwnd)) records[hwnd] = time;
+            };
+            var hook = Native.SetWinEventHook(0x8002, 0x8003, IntPtr.Zero, observe, (uint)engine.Id, 0, 0);
+            try {
+                CheckDocked(host, engines, engines.Count);
+                EnumChildWindows(host.MainWindowHandle, delegate(IntPtr h, IntPtr unused) {
+                    int pid;
+                    Native.GetWindowThreadProcessId(h, out pid);
+                    uint start, end;
+                    if (pid == engine.Id && Native.GetParent(Native.GetParent(h)) == host.MainWindowHandle &&
+                        firstShow.TryGetValue(h, out start) && firstHide.TryGetValue(h, out end) && end >= start)
+                        Console.WriteLine("Window {0} initial show-to-hide interval: {1} ms", engines.Count, end - start);
+                    return true;
+                }, IntPtr.Zero);
+            } finally {
+                if (hook != IntPtr.Zero) Native.UnhookWinEvent(hook);
+                GC.KeepAlive(observe);
+            }
         }
         static void Preview(Desk desk, string path) {
             using (var image = new System.Drawing.Bitmap(desk.bar.Width, desk.bar.Height)) {
@@ -70,35 +152,39 @@ namespace AliasMode.Workbench {
             Desk desk = null;
             Process app = null;
             try {
+                CheckDesktop();
                 Application.EnableVisualStyles();
                 if (args.Length == 2 && args[0] == "--test-pipe") {
                     using (var context = new Managed(args[1], Console.In)) Application.Run(context);
                     return 0;
                 }
                 Require(args.Length == 1 && Directory.Exists(args[0]), "Provide a test workspace");
+                CheckCancelledClose();
                 string profiles = Path.Combine(Path.GetFullPath(args[0]), Guid.NewGuid().ToString("N"), "profiles");
                 Directory.CreateDirectory(profiles);
                 using (var sha = SHA256.Create())
                 using (var stream = File.OpenRead(Program.Runtime))
                     Require(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant()
                         == RuntimePin.Sha256, "Unexpected AliasMode Chromium executable");
-                app = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--test-pipe \"" + profiles + "\"") {
-                    UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true
-                });
+                app = StartHost(profiles);
+                for (int i = 0; i < 3; i++) app.StandardInput.WriteLine("open test" + i);
                 for (int i = 0; i < 3; i++) {
-                    app.StandardInput.WriteLine("open test" + i);
                     string flags = "\"--user-data-dir=" + Path.Combine(profiles, "test" + i)
                         + "\" \"--aliasmode-window-label=" + new[] { "个人空间", "Studio", "研究笔记" }[i] + " · #" + (i+1) + " —\" --no-first-run --no-default-browser-check"
                         + " --disable-background-networking --disable-sync --disable-background-mode --disable-component-update --disable-extensions --log-level=3"
                         + " --proxy-server=http://127.0.0.1:1 \"--host-resolver-rules=MAP * ~NOTFOUND\" --window-size=830,590 about:blank";
                     processes.Add(Process.Start(new ProcessStartInfo(Program.Runtime, flags) { UseShellExecute = false }));
-                    CheckDocked(app, processes, i + 1);
+                    ObserveLaunch(app, processes);
+                    app.Refresh();
+                    Require(app.MainWindowTitle.Contains("#1"), "Batch launch switched away from first profile");
                     app.StandardInput.WriteLine("ready test" + i);
                 }
-                Console.WriteLine("PASS automatic first open and two more opens in the same host");
-                Require(PostMessage(app.MainWindowHandle, 0x10, IntPtr.Zero, IntPtr.Zero), "Close host failed");
-                Pump(650);
-                Require(Browser.Find(Program.Runtime, profiles).Count == 3, "Restore after closing the managed host");
+                Console.WriteLine("PASS batch opens in one host without switching profiles");
+                app.StandardInput.Close();
+                Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit failed");
+                Require(Browser.Find(Program.Runtime, profiles).Count == 3, "Manager exit should restore windows");
+                app.Dispose();
+                app = StartHost(profiles);
                 app.StandardInput.WriteLine("open test0");
                 app.StandardInput.WriteLine("open test1");
                 app.StandardInput.WriteLine("open test2");
@@ -177,7 +263,7 @@ namespace AliasMode.Workbench {
                 Pump(200);
                 Require(windows[1].Attached && Native.GetParent(Native.GetParent(windows[1].Window)) == desk.Handle, "Rejoin failed");
                 Console.WriteLine("PASS individual detach and rejoin");
-                desk.Close();
+                desk.ReleaseAll();
                 Pump(300);
                 for (int i = 0; i < 3; i++) {
                     Browser w = windows[i];
@@ -202,11 +288,31 @@ namespace AliasMode.Workbench {
                 Pump(850);
                 Require(!windows[2].Alive && windows[0].Attached && windows[1].Attached, "Unexpected close cascade");
                 desk.SelectLayout(1, 1);
-                desk.Close();
+                desk.ReleaseAll();
                 Pump(200);
                 Require((Native.GetWindowLongW(windows[0].Window, -16) & 0x01000000) != 0, "Maximize state lost");
                 Require((Native.GetWindowLongW(windows[1].Window, -16) & 0x20000000) != 0, "Minimize state lost");
                 Console.WriteLine("PASS independent process exit, maximized and minimized state restoration");
+                var replacement = Process.Start(closing.StartInfo);
+                processes.Add(replacement);
+                app.Dispose();
+                app = StartHost(profiles);
+                app.StandardInput.WriteLine("show " + String.Join(" ", windows.Select(b => b.Id)));
+                CheckDocked(app, processes, 3);
+                Require(PostMessage(app.MainWindowHandle, 0x10, IntPtr.Zero, IntPtr.Zero), "Close host failed");
+                var timeout = Stopwatch.StartNew();
+                do {
+                    Pump(100);
+                    app.Refresh();
+                } while ((app.MainWindowHandle != IntPtr.Zero || processes.Any(p => !p.HasExited)) && timeout.ElapsedMilliseconds < 9000);
+                if (app.MainWindowHandle != IntPtr.Zero || processes.Any(p => !p.HasExited)) {
+                    Console.WriteLine("Host {0}, surviving processes {1}, detached {2}", app.MainWindowHandle,
+                        processes.Count(p => !p.HasExited), Browser.Find(Program.Runtime, profiles).Count);
+                    foreach (var b in windows) Console.WriteLine("HWND {0} alive={1} parent={2} style={3:X} visible={4}",
+                        b.Window, b.Alive, Native.GetParent(b.Window), Native.GetWindowLongW(b.Window, -16), Native.IsWindowVisible(b.Window));
+                    throw new InvalidOperationException("X did not close visible and hidden browsers");
+                }
+                Console.WriteLine("PASS X closed grouped Chromium windows without detaching them");
                 return 0;
             } catch (Exception ex) {
                 Console.Error.WriteLine(ex);
@@ -216,7 +322,7 @@ namespace AliasMode.Workbench {
                     app.StandardInput.Close();
                     if (!app.WaitForExit(2500)) app.Kill();
                 }
-                if (desk != null && !desk.IsDisposed) desk.Close();
+                if (desk != null && !desk.IsDisposed) desk.ReleaseAll();
                 foreach (var p in processes) {
                     if (!p.HasExited) p.CloseMainWindow();
                     if (!p.WaitForExit(4000)) { p.Kill(); p.WaitForExit(3000); }

@@ -49,7 +49,7 @@ namespace AliasMode.Workbench {
                         if (ids.Length == 0 || ids.Contains(b.Id)) list.Items.Add(b, ids.Length > 0);
                     if (list.Items.Count == 0)
                         hint.Text = "未找到可组合的窗口。请先在 AliasMode 打开本地 Chromium 环境，关闭多余窗口后点「刷新」。";
-                    else hint.Text = "选择 1–4 个已打开的本地 Chromium 环境。\n关闭工作台会还原独立窗口，保留登录状态。";
+                    else hint.Text = "选择 1–4 个已打开的本地 Chromium 环境。\n点 × 关闭组内浏览器，点「全部拆分」保留独立窗口。";
                 };
                 refresh.Click += delegate { scan(); };
                 ok.Click += delegate {
@@ -73,7 +73,8 @@ namespace AliasMode.Workbench {
         private readonly ToolTip tips = new ToolTip { InitialDelay = 380, ReshowDelay = 100 };
         private readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer { Interval = 600 };
         private int active = 0, mode = 1;
-        private bool ready;
+        private bool ready, releasing;
+        internal event Action CloseRequested;
         private readonly List<StripButton> tabs = new List<StripButton>();
         private readonly List<StripButton> modes = new List<StripButton>();
         private StripButton detach, release;
@@ -110,18 +111,48 @@ namespace AliasMode.Workbench {
             FormClosed += delegate { watch.Dispose(); tips.Dispose(); };
         }
 
-        protected override void OnShown(EventArgs args) {
-            base.OnShown(args);
+        protected override void WndProc(ref Message message) {
+            // Handle WM_CLOSE itself. Framework CloseReason varies depending
+            // on whether Windows first sent a system-menu command.
+            if (message.Msg == 0x0010 && ready && !releasing && items.Count > 0) {
+                if (CloseRequested != null) CloseRequested();
+                var failed = new List<string>();
+                foreach (var w in items.ToArray()) {
+                    if (!w.RequestClose()) failed.Add(w.Label);
+                }
+                // Keep the parent alive for Chromium's confirmation dialogs.
+                // A cancelled prompt leaves the browser in its own tab.
+                watch.Interval = 80;
+                if (failed.Count > 0)
+                    MessageBox.Show(this, "以下环境未能接收关闭请求，已保留在工作台。\n" + String.Join("\n", failed));
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        protected override void OnLoad(EventArgs args) {
+            base.OnLoad(args);
             try {
                 foreach (var b in items) b.Attach(this);
                 ready = true;
-                SelectLayout(0, 1);
-                if (!ready) return;
-                watch.Start();
+                Arrange();
             } catch (Exception ex) {
-                Close();
+                ReleaseAll();
                 MessageBox.Show("组合失败，已尝试还原窗口。\n" + ex.Message);
             }
+        }
+
+        protected override void OnShown(EventArgs args) {
+            base.OnShown(args);
+            if (!ready) return;
+            SelectLayout(active, mode);
+            if (ready) watch.Start();
+        }
+
+        internal void ReleaseAll() {
+            releasing = true;
+            try { Close(); }
+            finally { releasing = false; }
         }
 
         private StripButton Add(Tool tool, string label, Action action) {
@@ -147,12 +178,12 @@ namespace AliasMode.Workbench {
             modes[1].Enabled = items.Count > 1;
             modes[2].Enabled = items.Count > 2;
             detach = Add(Tool.Detach, "拆出当前", DetachActive);
-            release = Add(Tool.Release, "全部拆分", Close);
+            release = Add(Tool.Release, "全部拆分", ReleaseAll);
         }
 
         internal void DetachActive() {
             if (!ready) return;
-            if (items.Count == 1) { Close(); return; }
+            if (items.Count == 1) { ReleaseAll(); return; }
             try { items[active].Restore(); }
             catch (Exception ex) { MessageBox.Show(this, ex.Message); return; }
             items.RemoveAt(active);
@@ -171,9 +202,7 @@ namespace AliasMode.Workbench {
             return true;
         }
 
-        internal void Append(Browser b) {
-            // Show() posts OnShown. A whole batch can arrive in the same timer
-            // tick, before that message runs. Queue those windows for OnShown.
+        internal void Append(Browser b, bool activate = true) {
             if (items.Any(w => w.Id == b.Id && w.Alive)) { ActivateProfile(b.Id); return; }
             if (items.Count >= 4) {
                 MessageBox.Show(this, "工作台最多容纳四个环境。新增环境已保留在独立窗口。");
@@ -187,7 +216,8 @@ namespace AliasMode.Workbench {
             }
             items.Add(b);
             MakeTabs();
-            ActivateProfile(b.Id);
+            if (activate) ActivateProfile(b.Id);
+            else ArrangeSafely();
         }
 
         internal void SelectLayout(int index, int layout) {
@@ -201,24 +231,27 @@ namespace AliasMode.Workbench {
         private void ArrangeSafely() {
             try { Arrange(); }
             catch (Exception ex) {
-                Close();
+                ReleaseAll();
                 MessageBox.Show("窗口布局失败，已尝试还原窗口。\n" + ex.Message);
             }
         }
 
         internal void CheckWindows() {
+            if (!ready || items.Count == 0) return;
+            if (watch.Interval != 600) watch.Interval = 600;
             var current = items[active];
             foreach (var item in items) {
                 if (!item.Alive) item.Restore();
                 else if (WindowState != FormWindowState.Minimized) item.Pin();
             }
             if (items.RemoveAll(b => !b.Attached) == 0) return;
-            if (items.Count == 0) { Close(); return; }
+            if (items.Count == 0) { ReleaseAll(); return; }
             active = Math.Max(0, items.IndexOf(current));
             if (items.Count < 3 && mode == 4) mode = 2;
             if (items.Count == 1) mode = 1;
             MakeTabs();
-            ArrangeSafely();
+            if (!current.Alive) SelectLayout(active, mode);
+            else ArrangeSafely();
         }
 
         private void Arrange() {

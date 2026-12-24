@@ -8,6 +8,7 @@ using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 namespace AliasMode.Workbench {
     internal static class Native {
@@ -40,6 +41,9 @@ namespace AliasMode.Workbench {
         [DllImport("user32", SetLastError=true)] static extern int SetWindowLongW(IntPtr hwnd, int index, int value);
         [DllImport("user32", SetLastError=true)] static extern IntPtr SetParent(IntPtr hwnd, IntPtr parent);
         [DllImport("kernel32")] static extern void SetLastError(int error);
+        [DllImport("kernel32")] internal static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32")] internal static extern bool GetProcessTimes(SafeProcessHandle handle, out long created,
+            out long exited, out long kernel, out long user);
         [DllImport("user32")] internal static extern IntPtr SetFocus(IntPtr hwnd);
         [DllImport("user32")] internal static extern IntPtr GetFocus();
         [DllImport("user32")] internal static extern bool IsChild(IntPtr parent, IntPtr child);
@@ -98,13 +102,31 @@ namespace AliasMode.Workbench {
             }
         }
         public override string ToString() { return Label + "   ·   " + Id; }
-        private Browser(IntPtr window, int pid, string id, string label) {
+        internal Browser(IntPtr window, int pid, string id, string label) {
             Window = window; Pid = pid; Id = id; Label = label;
         }
 
-        // Read only the running engine's flags. Never open profile databases or CDP.
-        internal static List<Browser> Find(string runtime, string profiles) {
-            var found = new List<Browser>();
+        internal sealed class Engine {
+            internal int Pid;
+            internal string Id, Label;
+            internal long Started;
+        }
+
+        private static long Started(int pid) {
+            // Check for PID reuse without enumerating the process list on the
+            // UI thread. Query-only access, restricted to a discovered engine.
+            using (var handle = Native.OpenProcess(0x1000, false, pid)) {
+                long created, exited, kernel, user;
+                if (handle.IsInvalid || !Native.GetProcessTimes(handle, out created, out exited, out kernel, out user))
+                    return 0;
+                return created;
+            }
+        }
+
+        // Identify the process while Chromium is still starting. Never open
+        // profile databases or CDP. Window detection need not wait on WMI.
+        internal static List<Engine> Discover(string runtime, string profiles) {
+            var found = new List<Engine>();
             string exactPath = runtime.Replace("\\", "\\\\").Replace("'", "\\'");
             using (var query = new ManagementObjectSearcher(
                 "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='chrome.exe' AND ExecutablePath='"
@@ -125,37 +147,61 @@ namespace AliasMode.Workbench {
                     string name = args.FirstOrDefault(a => a.StartsWith(label, StringComparison.Ordinal));
                     name = name == null ? id : name.Substring(label.Length).TrimEnd(' ', '—');
                     int pid = Convert.ToInt32(item["ProcessId"]);
-                    var windows = new List<IntPtr>();
-                    Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
-                        int owner;
-                        Native.GetWindowThreadProcessId(h, out owner);
-                        if (owner == pid && Native.IsWindowVisible(h) && Native.GetWindow(h, 4) == IntPtr.Zero) {
-                            var type = new StringBuilder(128);
-                            Native.GetClassName(h, type, type.Capacity);
-                            if (type.ToString() == "Chrome_WidgetWin_1") windows.Add(h);
-                        }
-                        return true;
-                    }, IntPtr.Zero);
-                    // Avoid choosing a popup or a second window for the same profile.
-                    if (windows.Count == 1) found.Add(new Browser(windows[0], pid, id, name));
+                    long started = Started(pid);
+                    if (started != 0) found.Add(new Engine { Pid = pid, Id = id, Label = name, Started = started });
                 }
+            }
+            return found;
+        }
+
+        internal static List<Browser> Find(string runtime, string profiles) {
+            return WindowsFor(Discover(runtime, profiles));
+        }
+
+        internal static List<Browser> WindowsFor(IEnumerable<Engine> engines) {
+            var found = new List<Browser>();
+            var byPid = engines.ToDictionary(e => e.Pid);
+            if (byPid.Count == 0) return found;
+            var windows = new Dictionary<int, IntPtr>();
+            Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
+                int pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (byPid.ContainsKey(pid) && Native.IsWindowVisible(h) && Native.GetWindow(h, 4) == IntPtr.Zero) {
+                    var type = new StringBuilder(128);
+                    Native.GetClassName(h, type, type.Capacity);
+                    // A second unowned window makes this profile ambiguous.
+                    if (type.ToString() == "Chrome_WidgetWin_1")
+                        windows[pid] = windows.ContainsKey(pid) ? IntPtr.Zero : h;
+                }
+                return true;
+            }, IntPtr.Zero);
+            foreach (var pair in windows) {
+                var engine = byPid[pair.Key];
+                if (pair.Value != IntPtr.Zero && Started(engine.Pid) == engine.Started)
+                    found.Add(new Browser(pair.Value, engine.Pid, engine.Id, engine.Label));
             }
             return found.OrderBy(b => b.Label).ToList();
         }
 
-        internal void Attach(Form parent) {
+        internal void Prepare() {
             before.Size = Marshal.SizeOf(typeof(Native.Placement));
             if (Attached || !Alive || !Native.IsWindowVisible(Window) || Native.IsHungAppWindow(Window)
                 || Native.GetParent(Window) != IntPtr.Zero || !Native.GetWindowPlacement(Window, ref before))
                 throw new InvalidOperationException("窗口已变化或未响应，请刷新后重试。");
-            viewport = new Panel { Visible = false, TabStop = false, BackColor = parent.BackColor };
-            parent.Controls.Add(viewport);
-            host = viewport.Handle;
             style = Native.GetWindowLongW(Window, StyleIndex) & ~0x31000000; // placement restores visible/min/max
             extended = Native.GetWindowLongW(Window, ExIndex);
             Attached = true;
             if (before.Show != 1) Native.ShowWindow(Window, 9);
             Native.ShowWindow(Window, 0);
+        }
+
+        internal void Attach(Form parent) {
+            if (!Attached) Prepare();
+            if (viewport != null || !Alive || Native.GetParent(Window) != IntPtr.Zero)
+                throw new InvalidOperationException("窗口归属已变化。");
+            viewport = new Panel { Visible = false, TabStop = false, BackColor = parent.BackColor };
+            parent.Controls.Add(viewport);
+            host = viewport.Handle;
             Native.Style(Window, StyleIndex, (style & ~Frame) | Child);
             Native.Style(Window, ExIndex, extended & ~0x40000); // WS_EX_APPWINDOW
             Native.Reparent(Window, host);
@@ -203,6 +249,13 @@ namespace AliasMode.Workbench {
             Pin();
         }
 
+        internal bool RequestClose() {
+            // Let Chromium handle beforeunload, downloads and session persistence.
+            // Never close a detached window, retry automatically or kill the process.
+            return !Alive || (Attached && Native.GetParent(Window) == host &&
+                Native.PostMessageW(Window, 0x0010, IntPtr.Zero, IntPtr.Zero)); // WM_CLOSE
+        }
+
         private void Unwatch() {
             if (moveHook != IntPtr.Zero) Native.UnhookWinEvent(moveHook);
             if (boundsHook != IntPtr.Zero) Native.UnhookWinEvent(boundsHook);
@@ -227,7 +280,7 @@ namespace AliasMode.Workbench {
                 throw new InvalidOperationException("窗口归属已变化。");
             Native.ShowWindow(Window, 0);
             try {
-                if (parent == host) Native.Reparent(Window, IntPtr.Zero);
+                if (host != IntPtr.Zero && parent == host) Native.Reparent(Window, IntPtr.Zero);
                 Native.Style(Window, StyleIndex, style);
                 Native.Style(Window, ExIndex, extended);
                 if (!Native.SetWindowPos(Window, IntPtr.Zero, 0, 0, 0, 0, 0x37)
