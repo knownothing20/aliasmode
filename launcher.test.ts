@@ -5833,6 +5833,37 @@ test("AliasMode Chromium gets a location near the proxy exit, closed loopback po
   expect(mac.args).toEqual([]);
 });
 
+test("WebRTC privacy uses the current local preference only on fresh Windows AliasMode Chromium launches", async () => {
+  const store = new ProfileStore(":memory:");
+  const profile = buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false);
+  store.upsertProfile(profile);
+  const args: string[][] = [];
+  let mode: "relay" | "blocked" | "auto" = "relay";
+  const launcher = newLauncher(store, fleet(), args, undefined, undefined, {
+    hostPlatform: "win32", hostArch: "x64", chromiumRuntimeRoot: "/fake/runtimes",
+    ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-159/chrome.exe",
+    captureFingerprint: async () => null,
+    webRtcPrivacy: { root: testDataRoot(store), mode: () => mode },
+  });
+  try {
+    await launcher.start(profile.id, [], { workbench: true });
+    mode = "blocked";
+    await launcher.start(profile.id);
+    expect(args).toHaveLength(1);
+    await launcher.stop(profile.id);
+    await launcher.start(profile.id, [], { headless: true });
+    await launcher.stop(profile.id);
+    mode = "auto";
+    await launcher.start(profile.id);
+    const extensions = args.map(list => list.find(arg => arg.startsWith("--load-extension=")));
+    expect(extensions[0]).toContain("webrtc-");
+    expect(extensions[1]).toContain("webrtc-");
+    expect(extensions[0]).not.toBe(extensions[1]);
+    expect(extensions[2]).toBeUndefined();
+    expect(args.flat().some(arg => arg.startsWith("--disable-extensions-except="))).toBe(false);
+  } finally { await launcher.stop(profile.id); store.close(); }
+});
+
 test("Chromium 155 shows the proxy exit IP to WebRTC; CloakBrowser does not", async () => {
   const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
   const launch = async (

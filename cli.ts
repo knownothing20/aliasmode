@@ -394,6 +394,7 @@ function makeLauncher(
   ensureSearchProvider = ensureDuckDuckGoDefault,
   // Local and Cloud profiles share one downloaded Chromium 159 runtime.
   chromiumRuntimeRoot?: string,
+  appConfig?: AppConfigStore,
 ): Launcher {
   const unsafeCanary = has(rest, "unsafe-disable-identity-gates");
   // Chrome will not start as root with its sandbox on, and Docker runs as root by default.
@@ -403,6 +404,10 @@ function makeLauncher(
   return new Launcher({
     store,
     autofill,
+    webRtcPrivacy: !remoteMode && appConfig?.read().mode === "local" ? {
+      root: resolve(appConfig.path, ".."),
+      mode: () => appConfig.read().webRtcMode ?? "relay",
+    } : undefined,
     dataRoot: defaultDataRoot,
     ...(chromiumRuntimeRoot ? { chromiumRuntimeRoot } : {}),
     headless: has(rest, "headless"),
@@ -2896,7 +2901,7 @@ async function main() {
       // stale crash row rejects startup before it can be proven dead.
       console.log(`${configuredMode.mode} mode: preparing browser recovery`);
       console.log("startup: initializing autofill bridge");
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, paths.runtimes);
+      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, paths.runtimes, appConfig);
       console.log(`startup: checking ${store.listLaunches().length} saved browser process(es)`);
       await launcher.reconcileOrphans();
       if (savedMode.mode !== "cloud") {
@@ -3018,7 +3023,7 @@ async function main() {
     }
     case "serve": {
       const store = new ProfileStore(dbPath);
-      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, paths.runtimes);
+      const launcher = makeLauncher(store, rest, savedMode.mode === "cloud", profileDataRoot, undefined, paths.runtimes, appConfig);
       await launcher.reconcileOrphans();
       if (savedMode.mode !== "cloud") await launcher.certifySurvivors();
       const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);

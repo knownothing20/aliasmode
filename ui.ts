@@ -37,6 +37,7 @@ import { checkProxy as runProxyCheck, type ProxyCheckResult } from "./proxy-chec
 import { handleProxyToolsRequest } from "./proxy-tools.ts";
 import { handleProxyMarkRequest } from "./proxy-marks.ts";
 import { proxyHealth, proxyId } from "./proxy-pool.ts";
+import { isWebRtcMode } from "./webrtc-privacy.ts";
 import { ipCheckAfterOpen, openIpCheck, type IpCheckOpener, type OpenedTabs } from "./ip-check.ts";
 import { handleTrashRequest } from "./trash.ts";
 import { importInbox, importBuffers, prepareImportBuffers, ProfileImportError, type ImportOverrides } from "./inbox.ts";
@@ -1124,6 +1125,18 @@ export async function handleUiRequest(
     if (typeof body.hidden !== "boolean") return noStoreJson({ ok: false, error: "hidden must be true or false" }, 400);
     const config = options.appConfig.write({ ...options.appConfig.read(), servicesHidden: body.hidden });
     return noStoreJson({ ok: true, hidden: config.servicesHidden === true });
+  }
+
+  if (pathname === "/ui/api/webrtc-privacy" && req.method === "POST") {
+    const rejected = rejectUntrustedJsonMutation(req);
+    if (rejected) return rejected;
+    if (!options.appConfig || remote || options.appConfig.read().mode !== "local") {
+      return noStoreJson({ ok: false, error: "Local mode required" }, 403);
+    }
+    const body = await req.json().catch(() => null);
+    if (!isWebRtcMode(body?.mode)) return noStoreJson({ ok: false, error: "Invalid WebRTC mode" }, 400);
+    const saved = options.appConfig.write({ ...options.appConfig.read(), webRtcMode: body.mode });
+    return noStoreJson({ ok: true, mode: saved.webRtcMode });
   }
 
   if (pathname === "/ui/api/ip-check" && req.method === "POST") {

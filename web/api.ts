@@ -1,4 +1,5 @@
 /** Typed client for the dashboard's /ui/api/* endpoints. */
+import type { WebRtcMode } from "../webrtc-privacy.ts";
 
 import type {
   AiUsageResponse,
@@ -144,6 +145,7 @@ export interface AppModeConfig {
   /** The user hid the Services page from the sidebar. */
   servicesHidden?: boolean;
   ipCheckOff?: boolean;
+  webRtcMode?: WebRtcMode;
   restartRequired?: boolean;
   legacyRemote?: boolean;
   /** Set when this host runs every Chromium profile on one runtime, so there is no version to choose. */
@@ -193,6 +195,15 @@ export async function fetchServices(): Promise<ServicesResult> {
   const body = await apiJson(response, path);
   if (!Array.isArray(body.services)) throw new Error(body.error || "The services list could not be loaded");
   return body as ServicesResult;
+}
+
+export async function saveWebRtcMode(mode: WebRtcMode): Promise<void> {
+  const path = "/ui/api/webrtc-privacy";
+  const response = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode }),
+  });
+  const body = await apiJson(response, path);
+  if (!response.ok || !body.ok || body.mode !== mode) throw new Error(body.error || "Could not save WebRTC settings");
 }
 
 export async function saveIpCheckOff(off: boolean): Promise<void> {

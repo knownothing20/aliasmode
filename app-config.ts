@@ -1,3 +1,4 @@
+import { isWebRtcMode, type WebRtcMode } from "./webrtc-privacy.ts";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { mkdirSync } from "node:fs";
@@ -13,6 +14,7 @@ export interface AppConfig {
   servicesHidden?: boolean;
   /** Set when the user turned off the IP check page (ip-check.ts). */
   ipCheckOff?: boolean;
+  webRtcMode?: WebRtcMode;
 }
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -49,6 +51,7 @@ export function parseAppConfig(value: unknown): AppConfig {
     localAnalytics: raw.localAnalytics === true,
     ...(raw.servicesHidden === true ? { servicesHidden: true } : {}),
     ...(raw.ipCheckOff === true ? { ipCheckOff: true } : {}),
+    ...(isWebRtcMode(raw.webRtcMode) ? { webRtcMode: raw.webRtcMode } : {}),
   };
 }
 

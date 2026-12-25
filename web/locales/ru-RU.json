@@ -1,4 +1,12 @@
 {
+  "WebRTC privacy · AliasMode Chromium": "Конфиденциальность WebRTC · AliasMode Chromium",
+  "Privacy · relay only (default)": "Только через ретранслятор (по умолчанию)",
+  "Block web peer connections": "Блокировать соединения WebRTC на сайтах",
+  "Uses only website-provided TURN relays. Calls without a relay may fail.": "Используются только серверы TURN сайта. Без них звонки могут не работать.",
+  "Disables peer connections on web pages. Calls may fail.": "Соединения WebRTC на сайтах заблокированы. Звонки могут не работать.",
+  "Uses the browser policy. Pages may learn your local IP address.": "Используются настройки браузера. Сайты могут узнать ваш локальный IP-адрес.",
+  "Applies when you close and reopen the environment.": "Закройте и снова откройте профиль, чтобы применить настройку.",
+  "Could not save WebRTC settings": "Не удалось сохранить настройки WebRTC",
   "Window mode": "Режим окна",
   "Group windows": "Вместе",
   "Separate windows": "Отдельно",

@@ -39,6 +39,7 @@ import { proxyId } from "./proxy-pool.ts";
 import { canonicalTimezone, localeAfterProxyExit } from "./profile-locale.ts";
 import type { AutofillBridge } from "./autofill-bridge.ts";
 import { AUTOFILL_EXTENSION_REVISION, autofillExtensionDir } from "./autofill-extension.ts";
+import { prepareWebRtcExtension, type WebRtcMode } from "./webrtc-privacy.ts";
 import { extensionNeedsDeveloperMode, isFirefoxAddonId } from "./extensions.ts";
 import { allocatePort, closedLoopbackPorts } from "./ports.ts";
 import {
@@ -543,6 +544,7 @@ export function platformHomeUrl(platform: string | undefined, telegramClient: "a
 export interface LauncherOptions {
   store: ProfileStore;
   autofill?: AutofillBridge;
+  webRtcPrivacy?: { root: string; mode: () => WebRtcMode };
   /** Path to the CloakBrowser binary. Defaults to $CLOAKBROWSER_BINARY_PATH. */
   binaryPath?: string;
   /**
@@ -940,6 +942,7 @@ const RESETTABLE_SESSION_STORES = [
 export class Launcher {
   private store: ProfileStore;
   private autofill?: AutofillBridge;
+  private readonly webRtcPrivacy?: LauncherOptions["webRtcPrivacy"];
   private dpapiKeysReadable: (keys: string[]) => Promise<boolean[] | null>;
   /** DPAPI answers per encrypted cookie key, so reopening a profile does not respawn PowerShell. */
   private readonly cookieKeyReadable = new Map<string, boolean>();
@@ -1061,6 +1064,7 @@ export class Launcher {
     this.store = opts.store;
     this.dpapiKeysReadable = opts.dpapiKeysReadable ?? ((keys) => dpapiKeysReadable(keys, 15_000));
     this.autofill = opts.autofill;
+    this.webRtcPrivacy = opts.webRtcPrivacy;
     this.binaryPath = opts.binaryPath ?? defaultBinaryPath();
     this.unsafeDisableIdentityGates = opts.unsafeDisableIdentityGates ?? false;
     this.expectedBinarySha256 = (
@@ -1556,6 +1560,7 @@ export class Launcher {
     geolocation?: ProfileGeolocation,
     softwareHost = false,
     groupedWindow = false,
+    privacyExtension?: string,
   ): string[] {
     const { chromeArgs } = splitLaunchUrls(launchArgs);
     const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
@@ -1683,6 +1688,7 @@ export class Launcher {
       );
     }
     const hasAssignedExtensions = extDirs.length > 0;
+    if (privacyExtension) extDirs.unshift(privacyExtension);
     if (this.autofill) extDirs.unshift(autofillExtensionDir(userDataDir));
     if (extDirs.length) {
       args.push(`--load-extension=${extDirs.join(",")}`);
@@ -2415,9 +2421,11 @@ export class Launcher {
       }
       const dock = opts.workbench === true && this.hostPlatform === "win32"
         && profile.chromiumRuntime === "aliasmode" && !headless;
+      const privacyExtension = this.webRtcPrivacy && this.hostPlatform === "win32" && profile.chromiumRuntime === "aliasmode"
+        ? prepareWebRtcExtension(this.webRtcPrivacy.root, this.webRtcPrivacy.mode()) : undefined;
       const args = this.buildArgs(
         profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
-        softwareHost, dock,
+        softwareHost, dock, privacyExtension,
       );
       // Identify only windows explicitly launched for the waiting workbench.
       // A forwarded Chromium switch alone must never enable windowsHide.

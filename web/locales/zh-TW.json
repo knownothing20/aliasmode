@@ -1,4 +1,12 @@
 {
+  "WebRTC privacy · AliasMode Chromium": "WebRTC 隱私保護 · AliasMode Chromium",
+  "Privacy · relay only (default)": "隱私保護 · 僅中繼（預設）",
+  "Block web peer connections": "停用網頁點對點連線",
+  "Uses only website-provided TURN relays. Calls without a relay may fail.": "只透過網站提供的中繼連線，減少內網位址暴露。沒有中繼的通話可能失敗。",
+  "Disables peer connections on web pages. Calls may fail.": "阻止網頁建立 WebRTC 點對點連線，可能影響語音及視訊通話。",
+  "Uses the browser policy. Pages may learn your local IP address.": "沿用瀏覽器自動設定，網頁可能讀到內網位址。",
+  "Applies when you close and reopen the environment.": "關閉再重新開啟環境後生效。",
+  "Could not save WebRTC settings": "無法儲存 WebRTC 設定",
   "Window mode": "開啟方式",
   "Group windows": "組合開啟",
   "Separate windows": "獨立開啟",

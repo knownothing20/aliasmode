@@ -88,6 +88,7 @@ import {
   verifyCloudSignUp,
   selectAppMode,
   saveIpCheckOff,
+  saveWebRtcMode,
   saveServicesHidden,
   localApiKeySettings,
   type LocalApiKeySettings,
@@ -1078,6 +1079,7 @@ function FingerprintPresetPicker({
 }
 
 function FingerprintSettings({
+  webRtcLabel,
   engine,
   chromiumRuntime,
   screen,
@@ -1097,6 +1099,7 @@ function FingerprintSettings({
   hardware,
   hostOs,
 }: {
+  webRtcLabel?: string;
   engine: "chromium" | "firefox";
   chromiumRuntime?: string;
   screen: string;
@@ -1179,7 +1182,8 @@ function FingerprintSettings({
           return (
             <label className="fld" key={label}>
               <span>{t(label)}</span>
-              <input value={stored ? `Stored · ${stored}` : t(value)} title={stored} readOnly tabIndex={-1} className="ro" />
+              <input value={label === "WebRTC" && engine === "chromium" && chromiumRuntime === "aliasmode" && webRtcLabel
+                ? webRtcLabel : stored ? `Stored · ${stored}` : t(value)} title={stored} readOnly tabIndex={-1} className="ro" />
             </label>
           );
         })}
@@ -1872,6 +1876,25 @@ function App() {
   const telegram = telegramGroup(language);
   const telegramPrompt = useTelegramPrompt(!!appMode && workspaceReady && !restartRequired && loaded, telegram.key);
   const localDesktop = appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke();
+  const rtcMode = appMode?.webRtcMode ?? "relay";
+  const rtcLabels = {
+    relay: t("Privacy · relay only (default)"),
+    blocked: t("Block web peer connections"),
+    auto: t("Automatic · proxy-aware"),
+  };
+  const [rtcSaving, setRtcSaving] = useState(false);
+  const changeRtcMode = async (mode: keyof typeof rtcLabels) => {
+    setRtcSaving(true);
+    setServicesSettingErr("");
+    try {
+      await saveWebRtcMode(mode);
+      setAppMode(current => current ? { ...current, webRtcMode: mode } : current);
+    } catch (error) {
+      setServicesSettingErr(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRtcSaving(false);
+    }
+  };
   const [singleWindow, setSingleWindow] = useState(() => readPref("am-single-window") !== "off");
   const openCountedProfile = async (id: string, registered = false) => {
     const result = localDesktop && singleWindow && canDock(profiles.find((p) => p.id === id))
@@ -5856,6 +5879,17 @@ function App() {
                 <input type="checkbox" checked={!appMode.ipCheckOff} onChange={(event) => void showIpCheck(event.target.checked)} />
                 <span>{t("Check the IP on ipscore.gg when a profile opens without saved tabs or with a new proxy")}</span>
               </label>}
+              {localDesktop && <label className="fld">
+                <span>{t("WebRTC privacy · AliasMode Chromium")}</span>
+                <select className="select" value={rtcMode} disabled={rtcSaving}
+                  onChange={e => void changeRtcMode(e.target.value as keyof typeof rtcLabels)}>
+                  {Object.entries(rtcLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+                <small className="hint">{rtcMode === "relay"
+                  ? t("Uses only website-provided TURN relays. Calls without a relay may fail.")
+                  : rtcMode === "blocked" ? t("Disables peer connections on web pages. Calls may fail.")
+                  : t("Uses the browser policy. Pages may learn your local IP address.")} {t("Applies when you close and reopen the environment.")}</small>
+              </label>}
               {servicesSettingErr && <p className="modal-err" role="alert">{t(servicesSettingErr)}</p>}
             </div>
           </section>
@@ -6591,6 +6625,7 @@ function App() {
                 />
               )}
               <FingerprintSettings
+                webRtcLabel={localDesktop ? rtcLabels[rtcMode] : undefined}
                 engine={form.engine} chromiumRuntime={appMode?.legacyRemote ? "" : appMode?.chromiumRuntime ?? form.chromiumRuntime}
                 screen={form.screen} onScreenChange={(value) => setF("screen", value)}
                 {...(appMode?.legacyRemote ? {} : {
@@ -6865,6 +6900,7 @@ function App() {
                     />
                   )}
                   {editEngine && <FingerprintSettings
+                    webRtcLabel={localDesktop ? rtcLabels[rtcMode] : undefined}
                     engine={editEngine} chromiumRuntime={editChromiumRuntime} screen={editForm.resolution ?? ""} onScreenChange={(value) => setEF("resolution", value)}
                     platformOs={editForm.platformOs ?? ""} onPlatformOsChange={editEngine === "chromium" ? (value) => setEF("platformOs", value) : undefined}
                     timezone={editForm.timezone ?? ""} onTimezoneChange={(value) => setEF("timezone", value)}
