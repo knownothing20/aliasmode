@@ -8,12 +8,16 @@ import { serveDashboard } from "../web.ts";
 import { statePaths } from "../paths.ts";
 import { ALIASMODE_VERSION } from "../version.ts";
 import { openCdp } from "../cdp.ts";
+import { platforms } from "../ai-platforms.ts";
 
 const base = process.env.AM_SPACE_ROOT!;
 const chrome = process.env.AM_SPACE_CHROME!;
 assert(base && /^leon-work-[0-9a-f]{32}$/.test(basename(base)) && chrome);
 const root = mkdtempSync(join(base,"space-"));
 const site = Bun.serve({ hostname:"127.0.0.1", port:0, fetch(req) {
+  if (new URL(req.url).pathname==="/usage") return new Response(
+    '<meta charset="utf-8"><title>Usage mock</title><main><h2>用量限额</h2><p>5 小时 剩余 72%</p><p>每周 已使用 17%</p><p>刷新时间 12:30</p></main>',
+    {headers:{"content-type":"text/html"}});
   if (new URL(req.url).pathname === "/chat") return new Response(`<!doctype html><meta charset="utf-8">
     <title>Local chat</title><model-response>old answer</model-response>
     <rich-textarea><div contenteditable="true" role="textbox" aria-label="Prompt"></div></rich-textarea>
@@ -37,6 +41,8 @@ const site = Bun.serve({ hostname:"127.0.0.1", port:0, fetch(req) {
     <div contenteditable="true" aria-label="Draft">replace me</div>`,{headers:{"content-type":"text/html"}});
 }});
 const endpoints = new Map<string,string>();
+// Isolated test process only. The shipped binary has no URL override.
+for(const provider of Object.values(platforms)) Object.assign(provider,{url:new URL("/chat",site.url).href});
 const profiles = ["one","two"].map(id => ({id,name:id,chromiumRuntime:"aliasmode"}));
 const kids: ReturnType<typeof Bun.spawn>[] = [];
 async function launch(id: string) {
@@ -84,8 +90,8 @@ const descriptor = join(root,"test-runtime.json");
 const fixture = { protocol:"aliasmode-runtime-v1",appVersion:ALIASMODE_VERSION,generation,nonce,
   port:dashboard.port,desktopPid:process.pid,sidecarPid:process.pid,desktopStartedAt:"100",readiness:"local",createdAt:Date.now() };
 const mcp = new Client({name:"local-smoke",version:"1"});
-const call = async (op:string,args:Record<string,unknown>={}) => {
-  const result = await mcp.callTool({name:"space_"+op,arguments:args});
+const call = async (op:string,args:Record<string,unknown>={},threadId="mockA") => {
+  const result = await mcp.callTool({name:"space_"+op,arguments:args,_meta:{threadId,sessionId:"shared"}});
   const body = (result.content as {text:string}[])[0]!.text;
   if(result.isError) throw new Error(body);
   return JSON.parse(body);
@@ -110,7 +116,7 @@ try {
   const transport = new StdioClientTransport({command,args,env:{ALIASMODE_RUNTIME_DESCRIPTOR:descriptor,
     APPDATA:process.env.APPDATA!,LOCALAPPDATA:process.env.LOCALAPPDATA!,PATH:process.env.PATH!,SystemRoot:process.env.SystemRoot!}});
   await mcp.connect(transport);
-  assert.equal((await mcp.listTools()).tools.length,11);
+  assert.equal((await mcp.listTools()).tools.length,14);
   assert.equal((await call("list")).profiles.length,2);
   const preset = async (params:object) => (await fetch(api,{...req,headers:{"content-type":"application/json",
     authorization:"Bearer "+nonce},body:JSON.stringify(params)})).json() as Promise<any>;
@@ -218,6 +224,61 @@ try {
   assert.deepEqual(preserved.map((t:any)=>t.targetId),before.map((t:any)=>t.targetId));
   assert.equal((await original.send("Runtime.evaluate",{expression:"document.querySelectorAll('model-response').length"},sessionId)).result.value,2);
   console.log("PASS original tab binding, stale URL rejection, delayed completion, old click ref rejected, detach");
+  const config=async (provider:string)=>assert.equal((await preset({op:"pool_config",profileId,provider})).ok,true);
+  await config("gemini");
+  const {targetId:usageId}=await original.send("Target.createTarget",{url:new URL("/usage",site.url).href,background:true});
+  let usageTab;
+  for(let n=0;n<50&&!usageTab;n++){
+    usageTab=(await call("tabs",{profileId})).tabs.find((x:any)=>x.title==="Usage mock");
+    if(!usageTab) await Bun.sleep(100);
+  }
+  assert(usageTab);
+  await original.send("Target.activateTarget",{targetId});
+  const bind=await preset({op:"pool_watch",profileId,tabId:usageTab.tabId});
+  assert.equal(bind.ok,true,JSON.stringify(bind));
+  const row=(await call("pool")).rows[0];
+  assert.equal(row.usage.state,"observed");
+  assert.deepEqual(row.usage.windows,[{hours:5,remaining:72},{hours:168,remaining:83}]);
+  assert.equal(row.usage.reset,"12:30");
+  assert(!(await call("tabs",{profileId})).tabs.some((x:any)=>x.tabId===usageTab.tabId));
+  const gemini={provider:"gemini",wait:true};
+  const first=await call("claim",gemini);
+  assert.equal(first.task.profileId,profileId);
+  assert.equal((await call("claim",gemini)).task.id,first.task.id);
+  assert.equal((await call("list",{},"mockB")).tasks.length,0);
+  for(const op of ["inspect","stop","read","pause","tabs"]){
+    await assert.rejects(call(op,op==="tabs"?{profileId}:{id:first.task.id},"mockB"));
+  }
+  assert.equal((await call("claim",gemini,"mockB")).position,1);
+  await call("stop",{id:first.task.id});
+  const nextOwner=await call("claim",gemini,"mockB");
+  assert.notEqual(nextOwner.task.id,first.task.id);
+  await call("stop",{id:nextOwner.task.id},"mockB");
+  assert((await original.send("Target.getTargets")).targetInfos.some((x:any)=>x.targetId===usageId));
+  const usageSession=(await original.send("Target.attachToTarget",{targetId:usageId,flatten:true})).sessionId;
+  const setUsage=async(text:string)=>{
+    await original.send("Runtime.evaluate",{expression:"document.querySelector('main').innerHTML="+
+      JSON.stringify("<h2>用量限额</h2><p>"+text+"</p>")},usageSession);
+    assert.equal((await preset({op:"pool_refresh",profileId})).ok,true);
+    return (await call("pool")).rows[0].usage;
+  };
+  assert.equal((await setUsage("5 小时 剩余 0%")).state,"limited");
+  await assert.rejects(call("claim",gemini));
+  const unknown=await setUsage("Unrelated data: 99%");
+  assert.equal(unknown.state,"unknown");
+  assert(!JSON.stringify(unknown).includes("Unrelated"));
+  assert.equal((await preset({op:"pool_watch",profileId,tabId:null})).ok,true);
+  await config("doubao");
+  const other=await call("claim",{provider:"doubao",profileId});
+  assert.equal(other.task.provider,"doubao");
+  for(let i=0;i<60;i++) {
+    if((await call("inspect",{id:other.task.id})).task.status!=="starting") break;
+    await Bun.sleep(100);
+  }
+  assert.equal((await call("read",{id:other.task.id})).snapshot.title,"Local chat");
+  await call("stop",{id:other.task.id});
+  await original.send("Target.closeTarget",{targetId:usageId});
+  console.log("PASS mock Gemini usage and second provider, MCP caller isolation, FIFO handoff, retained usage tab");
   original.close();
   console.log("PASS original tab preserved and only owned headless process closed");
 } finally {

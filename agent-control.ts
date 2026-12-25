@@ -252,7 +252,10 @@ export class AgentControlSession {
     switch (method) {
       case "spaces.request": {
         if (!this.deps.spaces) throw agentError("unavailable", "AI Spaces require the local desktop app");
-        return this.deps.spaces.request(stringParam(params, "op"), params);
+        const key=stringParam(params,"callerKey"),kind=params.callerKind;
+        if (!/^[0-9a-f]{64}$/.test(key) || (kind!=="client" && kind!=="thread" && kind!=="session"))
+          throw agentError("invalid_request","Restart the AI tools to establish a session");
+        return this.deps.spaces.request(stringParam(params, "op"),params,false,{key,kind});
       }
       case "profiles.list":
         return { profiles: await this.listProfiles() };

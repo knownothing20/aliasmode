@@ -12,6 +12,7 @@ import "./support.css";
 import "./community.css";
 import { AgentHost } from "./agent.tsx";
 import { TabControls } from "./spaces.tsx";
+import { PoolButton } from "./ai-pool.tsx";
 import { TelegramPrompt, telegramGroup, useTelegramPrompt } from "./community.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage, ProxyMoved, changeProxyIp, newExitText, proxyProblemCount, ProxyToolsError, proxyRequest, useProxyAutoCheck, type ProxyFilter } from "./proxies.tsx";
@@ -4998,6 +4999,7 @@ function App() {
         </>}
         <div className="headactions">
           {view === "profiles" && <>
+          {localDesktop && !appMode?.legacyRemote && <PoolButton zh={language.startsWith("zh")} />}
           {localDesktop && (
             <div className="segmented window-mode" role="group" aria-label={t("Window mode")}>
               {[true, false].map((grouped) => (

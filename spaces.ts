@@ -2,12 +2,16 @@ import { AgentControlSession, AGENT_CONTROL_PROTOCOL, type AgentControlDeps } fr
 import { BackgroundPage, BeforeClickError, SpaceError, spaceUrl, listTabs, type PageDisposition, type SpaceAction, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { LaunchGeneration } from "./launcher.ts";
+import { AiPool, ownerLabel, platform, platforms, type Owner, type Platform } from "./ai-pool.ts";
 
 export type SpacePreset = { id: string; profileIds: string[]; url: string; interval: number };
 
 export type SpaceView = {
+  provider?: Platform;
+  owner?: string;
+  acquiredAt?:number;
   existingTab?: boolean;
   cleanupPending?: boolean;
   lastClick?: "executed" | "not_executed" | "unknown";
@@ -26,6 +30,7 @@ type Options = {
   page?: typeof BackgroundPage.create | ((ws: string, headless: boolean, origin: string) => Promise<SpacePage>);
 };
 type Task = {
+  owner:Owner;
   view: SpaceView; page?: SpacePage; lease?: Lease; result?: SpaceSnapshot;
   work?: Promise<unknown>; lastUse: number; closing?: Promise<void>;
   disposition?: PageDisposition;
@@ -107,10 +112,12 @@ function revisions(snapshot?: SpaceSnapshot) {
 }
 
 export class Spaces {
+  private readonly pool:AiPool;
   private tasks = new Map<string, Task>();
   private closing = false;
   private timer: ReturnType<typeof setInterval>;
   constructor(private options: Options) {
+    this.pool=new AiPool(options.presetsPath ? join(dirname(options.presetsPath),"ai-pool.json") : undefined);
     this.timer = setInterval(() => this.tick(), 5000);
     this.timer.unref?.();
   }
@@ -150,7 +157,7 @@ export class Spaces {
     return { saved:true };
   }
 
-  private start(params: Record<string, unknown>, existingTab = false) {
+  private start(params: Record<string, unknown>, existingTab:boolean, owner:Owner, provider?:Platform) {
     const ids = existingTab ? [params.profileId] : params.profileIds;
     const tabId = existingTab ? params.tabId : undefined;
     if (existingTab && (typeof tabId !== "string" || !/^[0-9a-f]{64}$/.test(tabId)))
@@ -166,13 +173,17 @@ export class Spaces {
     const batch = ids.map(id => {
       const p = profiles.find(p => p.id === id);
       if (!p || this.busy(id)) throw new SpaceError("环境不可用或已在运行任务");
+      if (this.pool.pending(id) || this.pool.watchesTab(id,tabId)) throw new SpaceError("用量标签正在使用");
       if (!p.running && !launch) throw new SpaceError("所选环境未打开，请先打开环境");
       return p;
     });
     return batch.map(p => {
       const view: SpaceView = { id: crypto.randomUUID(), profileId: p.id, name: p.name, origin: url?.origin ?? "", existingTab,
         headless: !p.running, status: "starting", updatedAt: Date.now(), interval };
-      const task: Task = { view, lastUse: Date.now() };
+      view.provider=provider;
+      view.owner=ownerLabel(owner);
+      view.acquiredAt=Date.now();
+      const task: Task = { view, owner, lastUse: Date.now() };
       this.tasks.set(view.id, task);
       task.work = this.setup(task, url, launch, tabId as string | undefined);
       return { ...view };
@@ -264,6 +275,7 @@ export class Spaces {
     v.status = "stopping";
     return task.closing = (async () => {
       await task.work;
+      await this.pool.pending(v.profileId);
       if (keep && task.page) {
         try {
           this.check(task);
@@ -350,34 +362,118 @@ export class Spaces {
     } : {}) };
   }
 
-  async request(op: string, params: Record<string, unknown>, dashboard = false): Promise<unknown> {
+  private async refreshUsage(id:string,force=false) {
+    const task=[...this.tasks.values()].find(t=>t.view.profileId===id);
+    if (task && task.view.status!=="ready") {
+      if (force) throw new SpaceError("请在任务就绪后检查用量");
+      return;
+    }
+    await this.pool.refresh(id,this.options.current,force);
+  }
+
+  async request(op: string, params: Record<string, unknown>, dashboard = false,
+                caller:Owner={key:"local",kind:"client"}): Promise<unknown> {
+    const owner:Owner=dashboard?{key:"dashboard",kind:"dashboard"}:caller;
+    const visible=(t:Task)=>dashboard || t.owner.key===owner.key;
+    // A shared stdio client may omit thread metadata. Without it, the task
+    // handle is private to the original response and must never be rediscovered.
+    const discoverable=(t:Task)=>dashboard || (owner.kind==="thread" && visible(t));
     if (this.closing) throw new SpaceError("工作空间已关闭");
     if (dashboard && op === "status") return { tasks:this.list() };
-    if (op === "list") return { tasks: this.list(), profiles: this.options.profiles(), ...(dashboard ? {presets:this.presets()} : {}) };
+    if (op === "list") return { tasks:[...this.tasks.values()].filter(discoverable).map(t=>({...t.view})),
+      profiles:this.options.profiles(), ...(dashboard ? {presets:this.presets()} : {}) };
+    if (op === "pool") {
+      const rows=this.options.profiles().map(p=>{
+        const task=[...this.tasks.values()].find(t=>t.view.profileId===p.id);
+        const status=this.pool.status(p.id);
+        return {...p,...status,busy:!!task,checking:!!this.pool.pending(p.id),
+          task:task && discoverable(task)?{id:task.view.id,owner:task.view.owner,status:task.view.status,
+            acquiredAt:task.view.acquiredAt,lastUse:task.lastUse,cleanupPending:task.view.cleanupPending}:undefined};
+      });
+      return {rows:dashboard?rows:rows.filter(r=>r.provider),queue:this.pool.waiting(dashboard?undefined:owner)};
+    }
+    if (dashboard && (op==="pool_config" || op==="pool_watch" || op==="pool_refresh")) {
+      const profile=this.options.profiles().find(p=>p.id===params.profileId);
+      if (!profile) throw new SpaceError("环境不存在");
+      const id=profile.id;
+      if (op==="pool_config") {
+        if (this.busy(id) && this.pool.status(id)?.provider!==params.provider)
+          throw new SpaceError("请先释放环境再更换平台");
+        this.pool.configure(id,params.provider,params.paused===true);
+      } else if (op==="pool_watch") {
+        if (params.tabId===null) this.pool.unwatch(id);
+        else {
+          if (!profile.running || typeof params.tabId!=="string" || this.busy(id))
+            throw new SpaceError("请在空闲且已打开的环境中选取用量标签");
+          const lease=await this.options.acquire(id,false);
+          try {
+            const tabs=await (this.options.tabs ?? listTabs)(lease.ws);
+            if (!this.options.current(id,lease.ws,lease.generation) || this.busy(id) ||
+                !tabs.some(t=>t.tabId===params.tabId && t.origin===new URL(platforms.gemini.url).origin))
+              throw new SpaceError("请选择当前环境中的 Gemini 用量标签");
+            this.pool.watch(id,params.tabId,lease.ws,lease.generation);
+          } finally { await lease.release(); }
+          await this.refreshUsage(id,true);
+        }
+      } else await this.refreshUsage(id,true);
+      return {ok:true};
+    }
+    if (op==="claim" || op==="cancel") {
+      const p=platform(params.provider);
+      if (op==="cancel") { this.pool.cancel(owner,p); return {cancelled:true}; }
+      const id=params.profileId, excluded=params.excludeProfileId;
+      if ((id!==undefined && (typeof id!=="string" || !id)) ||
+          (excluded!==undefined && (typeof excluded!=="string" || !excluded)))
+        throw new SpaceError("环境编号无效");
+      if (!dashboard && owner.kind!=="thread" && (!id || params.wait===true))
+        throw new SpaceError("客户端未提供线程标识，请手选环境并关闭排队");
+      const own=[...this.tasks.values()].find(t=>t.owner.key===owner.key && t.view.provider===p && discoverable(t));
+      if (own) {
+        if ((id && own.view.profileId!==id) || own.view.profileId===excluded)
+          throw new SpaceError("请先停止原任务再切换环境，勿重复提交");
+        own.lastUse=Date.now();
+        return {task:{...own.view},reused:true};
+      }
+      const candidates=this.options.profiles().filter(row=>row.running).map(row=>row.id);
+      const pick=this.pool.select(owner,p,id,excluded,candidates,
+        key=>this.tasks.size<8 && !this.busy(key) && !this.pool.pending(key), params.wait===true);
+      if (!pick.id) return {queued:true,position:pick.position,until:pick.until};
+      const [task]=this.start({profileIds:[pick.id],url:platforms[p].url},false,owner,p);
+      return {task,reused:false};
+    }
     if (dashboard && (op === "save" || op === "forget")) return this.editPreset(op, params);
-    if (op === "start") return { tasks: this.start(params) };
+    if (op === "start") return { tasks: this.start(params,false,owner) };
     if (op === "tabs") {
       const p = this.options.profiles().find(p => p.id === params.profileId && p.running);
       if (!p) throw new SpaceError("请指定已打开的本地环境");
+      const blocked=()=>[...this.tasks.values()].some(t=>t.view.profileId===p.id && !discoverable(t));
+      if (blocked()) throw new SpaceError("环境已被其他会话占用");
       const lease = await this.options.acquire(p.id,false);
       try {
         const tabs = await (this.options.tabs ?? listTabs)(lease.ws);
         if (!this.options.current(p.id,lease.ws,lease.generation)) throw new SpaceError("环境已重启，请重新选择");
-        return { profileId:p.id,tabs };
+        if (blocked()) throw new SpaceError("环境已被其他会话占用");
+        return { profileId:p.id,tabs:dashboard ? tabs : tabs.filter(t=>!this.pool.watchesTab(p.id,t.tabId)) };
       } finally { await lease.release(); }
     }
-    if (op === "attach") return { tasks:this.start(params,true) };
+    if (op === "attach") return { tasks:this.start(params,true,owner) };
     const task = this.tasks.get(String(params.id));
-    if (!task) throw new SpaceError("任务不存在或已结束");
+    if (!task || !visible(task)) throw new SpaceError("任务不存在或已结束");
     const v = task.view;
     task.lastUse = Date.now();
+    if (["read","fill","click","wait"].includes(op) && this.pool.pending(v.profileId)) {
+      await this.pool.pending(v.profileId);
+      if (task.closing || !this.tasks.has(v.id)) throw new SpaceError("任务已结束");
+    }
     if (op === "dismissCleanup" && dashboard && v.cleanupPending && !task.closing) {
       this.tasks.delete(v.id);
       return { dismissed:true };
     }
     if (v.cleanupPending && op !== "stop" && op !== "inspect")
       throw new SpaceError("任务已停止，请检查待清理的资源");
-    if (op === "wait") return this.waitForChange(task,params);
+    if (op === "wait") {
+      return this.waitForChange(task,params);
+    }
     if (op === "stop") {
       try { await this.stop(task); } catch (e) { throw new SpaceError(explain(e)); }
       return { stopped: true, disposition:task.disposition };
@@ -421,18 +517,21 @@ export class Spaces {
   }
 
   tick(now = Date.now()) {
+    this.pool.expire(now);
     for (const t of this.tasks.values()) {
       if (t.view.cleanupPending) continue;
       if (now - t.lastUse >= 30 * 60_000) { void this.stop(t).catch(() => {}); continue; }
       const v = t.view;
-      if (v.interval && v.status === "ready" && now - v.updatedAt >= v.interval * 60_000)
+      if (!this.pool.pending(v.profileId) && v.interval && v.status === "ready" && now - v.updatedAt >= v.interval * 60_000)
         void this.run(t, { kind: "read" });
     }
+    for (const id of this.pool.watched()) void this.refreshUsage(id).catch(()=>{});
   }
 
   async shutdown() {
     this.closing = true;
     clearInterval(this.timer);
+    await Promise.allSettled([...this.pool.watched()].map(id=>this.pool.pending(id)));
     await Promise.allSettled([...this.tasks.values()].filter(t => !t.view.cleanupPending).map(t => this.stop(t)));
   }
 }

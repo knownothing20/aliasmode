@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { desktopSpaces, Spaces, type SpaceView } from "./spaces.ts";
+import { callerFor } from "./agent/space-host.ts";
+import { AiPool, type Owner } from "./ai-pool.ts";
 import { BackgroundPage, BeforeClickError, SpaceError, spaceUrl, type SpacePage, type SpaceSnapshot } from "./space-page.ts";
 
 const url = "https://example.test/";
@@ -62,6 +64,103 @@ function fixture() {
   };
   return { spaces, hooks, log, start };
 }
+
+const alice=callerFor({threadId:"caller-a",sessionId:"shared"});
+const bob=callerFor({threadId:"caller-b",sessionId:"shared"});
+const charlie=callerFor({threadId:"caller-c"});
+async function enroll(spaces:Spaces,profileId:string,provider="gemini",paused=false) {
+  await spaces.request("pool_config",{profileId,provider,paused},true);
+}
+function claim(spaces:Spaces,owner:Owner,args:Record<string,unknown>={}) {
+  return spaces.request("claim",{provider:"gemini",wait:true,...args},false,owner) as Promise<any>;
+}
+
+test("MCP thread isolation also covers old tool names, task views and tab discovery",async()=>{
+  const {spaces,log}=fixture();
+  const args={profileIds:["0"],url};
+  expect(callerFor({threadId:"caller-a",sessionId:"another"})).toEqual(alice);
+  expect(bob.key).not.toEqual(alice.key);
+  const {tasks}=await spaces.request("start",args,false,alice) as any;
+  await Bun.sleep(1);
+  expect(JSON.stringify(tasks)).not.toContain(alice.key);
+  expect(await spaces.request("list",{},false,bob)).toMatchObject({tasks:[]});
+  for(const op of ["tabs","inspect","read","pause","fill","click","wait","stop"]){
+    await expect(spaces.request(op,{id:tasks[0].id,profileId:"0",ref:"element-0",callerKey:alice.key},false,bob)).rejects.toThrow();
+  }
+  expect(log).toEqual(["navigate 0","read 0"]);
+  await spaces.request("stop",{id:tasks[0].id},true);
+});
+
+test("two providers use the same scheduler and manual selection never launches closed profiles",async()=>{
+  const {spaces}=fixture();
+  await enroll(spaces,"0");
+  await enroll(spaces,"1","doubao");
+  await enroll(spaces,"9");
+  await expect(claim(spaces,bob,{profileId:"9",allowLaunch:true})).rejects.toThrow();
+  await expect(claim(spaces,bob,{provider:"other"})).rejects.toThrow();
+  await expect(spaces.request("pool_config",{profileId:"2",provider:"gemini"},false,bob)).rejects.toThrow();
+  const a=await claim(spaces,alice);
+  const b=await claim(spaces,bob,{provider:"doubao",profileId:"1"});
+  expect(a.task.origin).toBe("https://gemini.google.com");
+  expect(b.task.origin).toBe("https://www.doubao.com");
+  expect((await claim(spaces,alice)).task.id).toBe(a.task.id);
+  const pool=await spaces.request("pool",{},false,bob);
+  expect(JSON.stringify(pool)).not.toContain(a.task.id);
+  expect(JSON.stringify(pool)).not.toContain(a.task.owner);
+  await expect(enroll(spaces,"0","doubao")).rejects.toThrow();
+});
+
+test("FIFO queue protects the next caller and never starts work without a poll",async()=>{
+  const {spaces}=fixture();
+  await enroll(spaces,"0");
+  const a=await claim(spaces,alice);
+  expect((await claim(spaces,bob)).position).toBe(1);
+  expect((await claim(spaces,charlie)).position).toBe(2);
+  await spaces.request("stop",{id:a.task.id},false,alice);
+  expect(spaces.busy("0")).toBe(false);
+  expect((await claim(spaces,charlie)).queued).toBe(true);
+  const b=await claim(spaces,bob);
+  expect(b.task.profileId).toBe("0");
+  await spaces.request("cancel",{provider:"gemini"},false,charlie);
+  expect(await spaces.request("pool",{},true)).toMatchObject({queue:[]});
+});
+
+test("queue expires, and manual fallback and disabled profiles fail closed",async()=>{
+  const {spaces}=fixture();
+  await enroll(spaces,"0");
+  await enroll(spaces,"1","gemini",true);
+  await expect(claim(spaces,callerFor({}))).rejects.toThrow("手选");
+  await expect(claim(spaces,bob,{profileId:"1"})).rejects.toThrow();
+  const a=await claim(spaces,callerFor({}),{profileId:"0",wait:false});
+  expect(await spaces.request("list",{},false,callerFor({}))).toMatchObject({tasks:[]});
+  expect(JSON.stringify(await spaces.request("pool",{},false,callerFor({})))).not.toContain(a.task.id);
+  await expect(claim(spaces,callerFor({}),{profileId:"0",wait:false})).rejects.toThrow();
+  const ticket=await claim(spaces,bob);
+  spaces.tick(ticket.until+1);
+  await spaces.request("stop",{id:a.task.id},true);
+  expect((await claim(spaces,charlie)).task.profileId).toBe("0");
+});
+
+test("explicit switch excludes the old profile and preserves task limits",async()=>{
+  const {spaces}=fixture();
+  await enroll(spaces,"0"); await enroll(spaces,"1");
+  const [a,b]=await Promise.all([claim(spaces,alice),claim(spaces,bob)]);
+  expect(a.task.profileId).not.toBe(b.task.profileId);
+  await expect(claim(spaces,alice,{excludeProfileId:a.task.profileId})).rejects.toThrow();
+  await spaces.request("stop",{id:a.task.id},true);
+  await spaces.request("stop",{id:b.task.id},true);
+  expect((await claim(spaces,alice,{excludeProfileId:a.task.profileId})).task.profileId).toBe(b.task.profileId);
+});
+
+test("usage binding is invalidated when the browser changes",async()=>{
+  const pool=new AiPool();
+  pool.configure("0","gemini",false);
+  pool.watch("0","b".repeat(64),"mock");
+  await pool.refresh("0",()=>false);
+  expect(pool.status("0")?.watched).toBe(false);
+  pool.configure("0","doubao",false);
+  expect(()=>pool.watch("0","b".repeat(64),"mock")).toThrow();
+});
 
 test("URL guard rejects credentials, unsafe schemes and malformed input", () => {
   for (const value of ["file:///tmp", "javascript:alert(1)", "https://me:pw@example.test/", "xxx", null])

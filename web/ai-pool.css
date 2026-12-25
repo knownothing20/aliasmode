@@ -1,0 +1,42 @@
+.pool-trigger.btn {color:var(--accent-ink);background:var(--accent-soft);border-color:var(--accent-line);white-space:nowrap}
+.pool-trigger span {font-size:18px;line-height:1}
+.pool-dialog {width:min(1050px,94vw);max-height:88vh;padding:0;border:1px solid var(--line);border-radius:18px;color:var(--ink);background:var(--surface);box-shadow:0 24px 90px #0d21422b;overflow:auto;font-size:13px}
+.pool-dialog[open] {display:flex;flex-direction:column}
+.pool-dialog::backdrop {background:#13244660;backdrop-filter:blur(3px)}
+.pool-dialog header,.pool-filter {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 24px 14px}
+.pool-dialog h2 {font-size:20px;letter-spacing:-.02em;margin:0 0 6px;font-weight:650}
+.pool-dialog p,.pool-dialog footer,.pool-dialog small,.pool-filter span {color:var(--ink-soft);margin:0;line-height:1.6}
+.pool-dialog header button {font-size:22px}
+.pool-filter {justify-content:flex-start;flex-wrap:wrap;padding-top:6px;gap:6px}
+.pool-filter button,.pool-actions button {border:0;cursor:pointer;border-radius:7px;padding:6px 10px;background:none;font:inherit;color:var(--ink-soft)}
+.pool-filter button[aria-pressed=true],.pool-filter button:hover,.pool-actions button:hover {color:var(--accent-ink);background:var(--accent-soft)}
+.pool-filter small {margin-left:5px;font-variant-numeric:tabular-nums}
+.pool-filter span {margin-left:auto;font-size:12px}
+.pool-filter b {color:var(--ink)}
+.pool-scroll {overflow:auto;min-height:110px;border-block:1px solid var(--line)}
+.pool-dialog table {width:100%;min-width:825px;border-collapse:collapse;text-align:left;white-space:nowrap;line-height:1.5}
+.pool-dialog th {background:var(--surface-sunken);position:sticky;top:0;z-index:1;font-size:12px;color:var(--ink-soft);font-weight:550}
+.pool-dialog td,.pool-dialog th {padding:11px 14px}
+.pool-dialog td:first-child,.pool-dialog th:first-child {padding-left:24px}
+.pool-dialog td:first-child strong {display:block;overflow:hidden;max-width:158px;text-overflow:ellipsis}
+.pool-dialog td {border-top:1px solid var(--line);height:70px}
+.pool-dialog td small,.pool-picker small {display:block;font-size:11px;margin-top:3px}
+.pool-dialog select {font:inherit;border:1px solid var(--line);background:var(--surface);color:inherit;padding:6px 9px;border-radius:8px}
+.pool-state {display:inline-flex;align-items:center;gap:7px;color:var(--ink-soft)}
+.pool-state::before {content:"";width:7px;height:7px;border-radius:50%;background:currentColor;opacity:.55}
+.pool-state.free::before {background:#14ac80;opacity:1}
+.pool-state.busy::before {background:var(--accent-ink);opacity:1}
+.pool-meter {display:flex;align-items:center;gap:6px;font-size:12px;font-variant-numeric:tabular-nums}
+.pool-meter strong {margin-left:auto}
+.pool-meter meter {width:43px}
+.pool-actions {display:flex;flex-wrap:wrap;max-width:195px}
+.pool-actions button {padding:4px 7px;color:var(--accent-ink)}
+.pool-dialog button:disabled {opacity:.5;cursor:default}
+.pool-dialog .pool-alert,.pool-dialog .pool-danger {color:#da493f}
+.pool-alert,.pool-queue,.pool-empty,.pool-dialog footer,.pool-picker {padding:14px 24px}
+.pool-picker {line-height:1.7;max-height:30vh;overflow:auto;background:var(--surface-sunken)}
+.pool-picker>.btn {float:right}
+.pool-picker .ai-tab-choice {margin-top:5px;background:var(--surface)}
+.pool-queue {border-top:1px solid var(--line)}
+.pool-dialog footer {font-size:12px}
+@media(max-width:1140px){.pool-trigger span{display:none}.pool-trigger.btn{padding-inline:8px}}

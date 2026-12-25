@@ -114,6 +114,48 @@ function inPage(action: SpaceAction, origin: string, allowVisible: boolean, pref
   return { title: document.title.slice(0, 200), text: document.body?.innerText.slice(0, 16000) ?? "", controls, reply };
 }
 
+export type UsageReading = { state:"unknown"|"unreadable"|"foreground"|"limited"|"observed";
+  windows?:{hours:5|168; remaining:number}[]; reset?:string };
+
+// Runs in a fresh isolated world. Never return arbitrary page text or controls.
+export function usageInPage(origin:string):UsageReading {
+  if (location.origin!==origin) return {state:"unreadable"};
+  if (document.visibilityState!=="hidden") return {state:"foreground"};
+  const heading=Array.from(document.querySelectorAll<HTMLElement>('h1,h2,h3,[role=heading]'))
+    .find(el=>/^(用量限额|使用限额|usage limits)$/i.test(el.innerText.trim()));
+  const root=heading?.closest<HTMLElement>('dialog,[role=dialog],main,[role=main]');
+  if (!root || root.querySelector("model-response, user-query, [data-message-author-role], [contenteditable=true]"))
+    return {state:"unknown"};
+  const lines=root.innerText.split(/\n/).map(l=>l.trim()).filter(Boolean).slice(0,40);
+  const windows:NonNullable<UsageReading["windows"]>=[];
+  let reset:string|undefined;
+  let limited=false;
+  for (const line of lines) {
+    if (/^(已达到(用量|使用)?限额|usage limit reached|you['’]ve reached your usage limit)[。.!]?$/i.test(line)) limited=true;
+    const time=line.match(/^(?:重置时间|刷新时间|resets? at)\s*[:：]?\s*((?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?)$/i);
+    if (time) reset=time[1];
+    const period=line.match(/^(5\s*(?:小时|hours?|h)|每周|本周|weekly|week)\s*(?:限额|limit)?\s*[:：-]?\s*(.*)$/i);
+    if (!period) continue;
+    const ratio=period[2]!.match(/^(剩余|已使用|已用|remaining|used)\s*[:：]?\s*(\d{1,3})\s*%$/i)
+      ?? period[2]!.match(/^(\d{1,3})\s*%\s*(remaining|used|剩余|已使用|已用)$/i);
+    if (!ratio) continue;
+    const value=Number(ratio[1]!.match(/^\d/) ? ratio[1] : ratio[2]);
+    if (value>100) continue;
+    const hours=period[1]!.startsWith("5")?5:168;
+    if (windows.some(w=>w.hours===hours)) return {state:"unknown"};
+    windows.push({hours,remaining:/已用|已使用|used/i.test(ratio[0])?100-value:value});
+  }
+  return {state:limited || windows.some(w=>w.remaining===0) ? "limited" : windows.length?"observed":"unknown",windows,reset};
+}
+
+export async function readUsageTab(ws:string,tabId:string,origin:string):Promise<UsageReading> {
+  const {page,origin:actual}=await BackgroundPage.attach(ws,tabId);
+  try {
+    if (actual!==origin) throw new SpaceError("用量标签来源不符");
+    return await page.usage(origin);
+  } finally { await page.dispose(true); }
+}
+
 export class BackgroundPage {
   private constructor(private cdp: CdpConnection, private target: string, private session: string,
     private headless: boolean, private origin: string, private borrowed = false) {}
@@ -160,6 +202,18 @@ export class BackgroundPage {
     if (response.errorText || response.isDownload) throw new SpaceError("页面加载失败或触发下载 " +
       (/^net::ERR_[A-Z0-9_]+$/.test(response.errorText) ? response.errorText : ""));
     await loaded;
+  }
+
+  async usage(origin:string):Promise<UsageReading> {
+    const {frameTree}=await this.cdp.send("Page.getFrameTree",{},this.session);
+    if (spaceUrl(frameTree.frame.url).origin!==origin) return {state:"unreadable"};
+    const {executionContextId}=await this.cdp.send("Page.createIsolatedWorld",{
+      frameId:frameTree.frame.id,worldName:"aliasmode-usage-"+this.target,
+    },this.session);
+    const response=await this.cdp.send("Runtime.callFunctionOn",{
+      executionContextId,functionDeclaration:usageInPage.toString(),arguments:[{value:origin}],returnByValue:true,
+    },this.session);
+    return response.result?.value ?? {state:"unreadable"};
   }
 
   async perform(action: SpaceAction): Promise<SpaceSnapshot | null> {
