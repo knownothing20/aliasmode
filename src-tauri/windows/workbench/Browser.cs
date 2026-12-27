@@ -178,6 +178,7 @@ namespace AliasMode.Workbench {
                 try {
                     Native.Style(h, ExIndex, (previous & ~TaskBits) | Native.ToolWindow);
                     saved[h] = previous & TaskBits;
+                    Native.RemoveTaskButton(h);
                 } catch (Win32Exception) { /* A transient window can disappear during creation. */ }
             }
 
@@ -207,6 +208,7 @@ namespace AliasMode.Workbench {
         }
 
         private int? initialTaskBits;
+        private int startupShellChecks;
 
         private static long Started(int pid) {
             // Check for PID reuse without enumerating the process list on the
@@ -351,6 +353,9 @@ namespace AliasMode.Workbench {
             Native.Style(Window, StyleIndex, (style & ~Frame) | Popup);
             Native.SetOwner(Window, host);
             EnforceTaskbarStyle();
+            // Chromium can independently publish a button after being attached.
+            // Check unconditionally for a short time, even if styles did not change.
+            if (startHidden) startupShellChecks = 4;
             int pid;
             uint thread = Native.GetWindowThreadProcessId(Window, out pid);
             if (thread == 0 || pid != Pid) throw new InvalidOperationException("浏览器已退出。");
@@ -381,6 +386,12 @@ namespace AliasMode.Workbench {
             Native.RemoveTaskButton(Window);
         }
 
+        internal void CheckStartupButton() {
+            if (startupShellChecks == 0 || !Owned) return;
+            --startupShellChecks;
+            Native.RemoveTaskButton(Window);
+        }
+
         internal void Pin() {
             if (positioning || !Owned || Native.IsHungAppWindow(Window)) return;
             try { EnforceTaskbarStyle(); }
@@ -400,6 +411,7 @@ namespace AliasMode.Workbench {
                 if ((current & 0x21000000) != 0) Native.ShowWindow(Window, 4);
                 // Keep all visible panes in the owner's group, never topmost.
                 Native.SetWindowPos(Window, IntPtr.Zero, screen.Left, screen.Top, screen.Width, screen.Height, 0x254);
+                if (startupShellChecks > 0) Native.RemoveTaskButton(Window);
             } finally { positioning = false; }
         }
 

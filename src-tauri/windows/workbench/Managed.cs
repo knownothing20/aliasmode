@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -20,11 +21,27 @@ namespace AliasMode.Workbench {
         private readonly HashSet<string> batchIds = new HashSet<string>();
         private DateTime batchDeadline, revealAfter;
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 45 };
-        private DateTime fastUntil;
         private Task<List<Browser.Engine>> scan;
         private List<Browser.Engine> engines = new List<Browser.Engine>();
         private readonly Dictionary<int, Browser.StartupGuard> guards = new Dictionary<int, Browser.StartupGuard>();
         private DateTime nextScan;
+        private DateTime nextEarlyScan;
+        private readonly uint[] processIds = new uint[4096];
+        private readonly HashSet<uint> knownPids = new HashSet<uint>();
+        [DllImport("kernel32.dll")]
+        private static extern bool K32EnumProcesses([Out] uint[] ids, int bytes, out int used);
+
+        // Use a PID change only as a wakeup. Browser.Discover still authenticates
+        // the image path, launch marker, profile directory and process generation.
+        // Slow proxy checks should not generate a stream of expensive WMI queries.
+        private bool NewProcessStarted() {
+            int used;
+            if (!K32EnumProcesses(processIds, processIds.Length * 4, out used) ||
+                used == processIds.Length * 4) return true;
+            bool changed = false;
+            for (int i = 0; i < used / 4; i++) changed |= knownPids.Add(processIds[i]);
+            return changed;
+        }
         private Desk desk;
         private volatile bool ended;
 
@@ -73,7 +90,6 @@ namespace AliasMode.Workbench {
                 pending.Remove(id);
                 return;
             }
-            fastUntil = DateTime.UtcNow.AddSeconds(3);
             nextScan = DateTime.MinValue;
             pending[id] = DateTime.UtcNow.AddSeconds(verb == "open" ? 120 : 12);
         }
@@ -141,9 +157,13 @@ namespace AliasMode.Workbench {
             RevealBatch();
             // Use a short interval only while a launch is expected. Never
             // overlap WMI scans or keep polling for windows when idle.
-            int interval = pending.Count == 0 ? 45 : DateTime.UtcNow < fastUntil ? 15 : 120;
+            // Proxy and binary checks can outlast a fixed warm-up. Keep the
+            // fast path for every registered launch, including late siblings.
+            bool launching = pending.Keys.Any(id => starting.Contains(id) || batchIds.Contains(id));
+            int interval = pending.Count == 0 ? 45 : launching ? 15 : 60;
             if (timer.Interval != interval) timer.Interval = interval;
             if (pending.Count == 0) {
+                knownPids.Clear();
                 ClearGuards();
                 engines.Clear();
                 if (scan != null && scan.IsCompleted) {
@@ -158,8 +178,10 @@ namespace AliasMode.Workbench {
                     scan = null;
                     engines = complete.GetAwaiter().GetResult();
                 }
-                if (scan == null && DateTime.UtcNow >= nextScan) {
-                    nextScan = DateTime.UtcNow.AddMilliseconds(interval == 15 ? 85 : 300);
+                var now = DateTime.UtcNow;
+                if (scan == null && ((launching && now >= nextEarlyScan && NewProcessStarted()) || now >= nextScan)) {
+                    nextEarlyScan = now.AddMilliseconds(40);
+                    nextScan = now.AddMilliseconds(launching ? 250 : 180);
                     scan = Task.Run(() => Browser.Discover(Program.Runtime, profiles));
                 }
                 WatchStartingWindows();

@@ -38,6 +38,17 @@ namespace AliasMode.Workbench {
         }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hot = true; Invalidate(); }
+        protected override void WndProc(ref Message m) {
+            // Switching to the owned Chromium window can drop the Button's capture
+            // before UP arrives. Commit tab selection on DOWN, like a native tab.
+            // Detach and other actions retain release-to-confirm semantics.
+            if (kind == Tool.Profile && (m.Msg == 0x0201 || m.Msg == 0x0203)) {
+                if (Enabled && ClientRectangle.Contains(new Point(unchecked((int)m.LParam.ToInt64()))))
+                    PerformClick();
+                return;
+            }
+            base.WndProc(ref m);
+        }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = down = false; Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); down = true; Invalidate(); }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); down = false; Invalidate(); }

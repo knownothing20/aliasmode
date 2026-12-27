@@ -229,6 +229,28 @@ namespace AliasMode.Workbench {
             Console.WriteLine("PASS cancelled close remains visible, no forced retry, detached browser untouched");
         }
 
+        static void ClickTabs(Desk desk, List<Browser> browsers) {
+            int clicks = 0;
+            foreach (var tab in desk.bar.Controls.OfType<StripButton>().Take(3))
+                tab.Click += delegate { clicks++; };
+            int count = 0;
+            foreach (var i in new[] { 1, 2, 0, 2, 1, 0 }) {
+                var button = (StripButton)desk.bar.Controls[i];
+                var xy = new IntPtr((button.Height / 2 << 16) | (button.Width / 2));
+                // Model activation followed by a delayed release over RDP. Do not
+                // reposition the pointer, use SendInput, or call SelectLayout.
+                Native.SetActiveWindow(desk.Handle);
+                Require(PostMessage(button.Handle, 0x201, new IntPtr(1), xy), "Tab press failed");
+                Pump(145);
+                Require(button.Chosen && browsers[i].CanReceiveInput, "Tab did not switch on press #" + (i+1));
+                Require(PostMessage(button.Handle, 0x202, IntPtr.Zero, xy), "Tab release failed");
+                Pump(160);
+                Require(clicks == ++count && button.Chosen && browsers[i].HasInputFocus &&
+                    browsers.Count(b => Native.IsWindowVisible(b.Window)) == 1, "Lost, duplicate or unfocused selection #" + (i+1));
+            }
+            Console.WriteLine("PASS 6 delayed press/release cycles on actual environment buttons; one selection and one focused browser each");
+        }
+
         static void CheckDocked(Process app, List<Process> engines, int expected, bool staged = false) {
             var wait = Stopwatch.StartNew();
             int total = 0, shown = 0;
@@ -275,7 +297,7 @@ namespace AliasMode.Workbench {
             return (style & (Native.AppWindow | Native.ToolWindow)) == Native.ToolWindow;
         }
 
-        static void ObserveLaunch(Process host, List<Process> engines, string profiles) {
+        static void ObserveLaunch(Process host, List<Process> engines, string profiles, bool registered = false) {
             var engine = engines.Last();
             bool hidden = !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_BUN"));
             bool surfaced = false;
@@ -294,7 +316,7 @@ namespace AliasMode.Workbench {
             var hook = Native.SetWinEventHook(0x8002, 0x8003, IntPtr.Zero, observe, (uint)engine.Id, 0, 0);
             try {
                 Require(hook != IntPtr.Zero, "Cannot observe startup");
-                if (engines.Count == 1) {
+                if (engines.Count == 1 && !registered) {
                     if (hidden) {
                         var wait = Stopwatch.StartNew();
                         Browser.Engine starting = null;
@@ -376,7 +398,15 @@ namespace AliasMode.Workbench {
                     using (var context = new Managed(args[1], Console.In)) Application.Run(context);
                     return 0;
                 }
-                Require(args.Length == 1 && Directory.Exists(args[0]), "Provide a test workspace");
+                bool clicksOnly = args.Length == 2 && args[1] == "--click-test";
+                Require((args.Length == 1 || clicksOnly) && Directory.Exists(args[0]), "Provide a test workspace");
+                if (clicksOnly) Require(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_DESKTOP")) &&
+                    !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AM_TEST_BUN")), "Requires isolated desktop and hidden Chromium");
+                if (clicksOnly) {
+                    var log = new StreamWriter(Path.Combine(args[0], "click-test.log"), false) { AutoFlush = true };
+                    Console.SetOut(log);
+                    Console.SetError(log);
+                }
                 CheckCancelledClose();
                 string profiles = Path.Combine(Path.GetFullPath(args[0]), Guid.NewGuid().ToString("N"), "profiles");
                 Directory.CreateDirectory(profiles);
@@ -385,6 +415,10 @@ namespace AliasMode.Workbench {
                     Require(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant()
                         == RuntimePin.Sha256, "Unexpected AliasMode Chromium executable");
                 app = StartHost(profiles);
+                if (clicksOnly) {
+                    app.StandardInput.WriteLine("open test0 test1 test2");
+                    Pump(8100);
+                }
                 var launchFlags = new Dictionary<int, string>();
                 for (int i = 0; i < 3; i++) {
                     string flags = "\"--user-data-dir=" + Path.Combine(profiles, "test" + i)
@@ -395,7 +429,7 @@ namespace AliasMode.Workbench {
                     var browser = Launch(flags);
                     processes.Add(browser);
                     launchFlags[browser.Id] = flags;
-                    ObserveLaunch(app, processes, profiles);
+                    ObserveLaunch(app, processes, profiles, clicksOnly);
                     app.StandardInput.WriteLine("ready test" + i);
                 }
                 CheckDocked(app, processes, 3);
@@ -406,6 +440,19 @@ namespace AliasMode.Workbench {
                 app.StandardInput.Close();
                 Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit failed");
                 Require(Browser.Find(Program.Runtime, profiles).Count == 3, "Manager exit should restore windows");
+                if (clicksOnly) {
+                    var group = Browser.Find(Program.Runtime, profiles).OrderBy(b => b.Id).ToList();
+                    desk = new Desk(group);
+                    desk.Show();
+                    Pump(400);
+                    ClickTabs(desk, group);
+                    desk.ReleaseAll();
+                    Pump(300);
+                    Require(group.All(b => !b.Attached && Native.IsWindowVisible(b.Window) && !ExcludedFromTaskbar(b.Window)),
+                        "Detach did not restore browser windows");
+                    Console.WriteLine("PASS detached all test windows");
+                    return 0;
+                }
                 app.Dispose();
                 app = StartHost(profiles);
                 app.StandardInput.WriteLine("open test0 test1 test2");

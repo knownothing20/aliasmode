@@ -74,6 +74,7 @@ namespace AliasMode.Workbench {
         private readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer { Interval = 600 };
         private int active = 0, mode = 1;
         private Browser inputPane;
+        private int focusRevision;
         private bool ready, releasing;
         internal event Action CloseRequested;
         private readonly List<StripButton> tabs = new List<StripButton>();
@@ -161,6 +162,7 @@ namespace AliasMode.Workbench {
         }
 
         private void FocusPane(Browser browser) {
+            ++focusRevision;
             if (!ready || releasing || WindowState == FormWindowState.Minimized ||
                 !items.Contains(browser) || !browser.CanReceiveInput) return;
             inputPane = browser;
@@ -172,10 +174,13 @@ namespace AliasMode.Workbench {
         protected override void OnActivated(EventArgs args) {
             base.OnActivated(args);
             if (!ready || releasing) return;
+            int revision = ++focusRevision;
             // Wait for WinForms to finish restoring its managed toolbar.
-            // Never activate a background window or refocus a hidden pane.
+            // Never steal a pending toolbar click or undo a newer selection.
             BeginInvoke((Action)delegate {
-                if (!ready || releasing || items.Count == 0 || Native.GetActiveWindow() != Handle) return;
+                if (IsDisposed || !ready || releasing || items.Count == 0 || revision != focusRevision ||
+                    Native.GetActiveWindow() != Handle || (Control.MouseButtons & MouseButtons.Left) != 0 ||
+                    bar.Controls.Cast<Control>().Any(c => c.Capture)) return;
                 var target = inputPane != null && inputPane.CanReceiveInput ? inputPane : items[active];
                 FocusPane(target);
             });
@@ -284,7 +289,10 @@ namespace AliasMode.Workbench {
             var current = items[active];
             foreach (var item in items) {
                 if (!item.Alive) item.Restore();
-                else if (WindowState != FormWindowState.Minimized) item.Pin();
+                else if (WindowState != FormWindowState.Minimized) {
+                    item.Pin();
+                    item.CheckStartupButton();
+                }
             }
             if (items.RemoveAll(b => !b.Attached) == 0) return;
             if (items.Count == 0) { ReleaseAll(); return; }
