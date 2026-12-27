@@ -22,6 +22,8 @@ namespace AliasMode.Workbench {
         [ComImport, Guid("56FDF344-FD6D-11D0-958A-006097C9A090")]
         private class TaskbarList {}
         [DllImport("user32")] private static extern IntPtr GetShellWindow();
+        [DllImport("dwmapi.dll")] internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+        [DllImport("dwmapi.dll")] internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
         internal static void RemoveTaskButton(IntPtr window) {
             // A browser can register a button independently of its visibility.
@@ -154,13 +156,15 @@ namespace AliasMode.Workbench {
             internal StartupGuard(Engine engine) {
                 this.engine = engine;
                 created = OnCreate;
-                hook = Native.SetWinEventHook(0x8000, 0x8000, IntPtr.Zero, created, (uint)engine.Pid, 0, 0);
+                hook = Native.SetWinEventHook(0x8000, ObjectShow, IntPtr.Zero, created, (uint)engine.Pid, 0, 0);
                 // The initial scan can finish after the first creation event.
                 Native.EnumWindows(delegate(IntPtr h, IntPtr unused) { Guard(h); return true; }, IntPtr.Zero);
             }
 
             private void OnCreate(IntPtr handle, uint kind, IntPtr h, int obj, int child, uint thread, uint time) {
-                if (!disposed && obj == 0 && child == 0) Guard(h);
+                if (disposed || obj != 0 || child != 0) return;
+                if (kind == 0x8001) saved.Remove(h);
+                else Guard(h);
             }
 
             private bool Matches(IntPtr h) {
@@ -173,11 +177,12 @@ namespace AliasMode.Workbench {
             }
 
             private void Guard(IntPtr h) {
-                if (saved.ContainsKey(h) || !Matches(h) || Native.IsWindowVisible(h)) return;
+                if (!Matches(h)) return;
+                if (Native.IsWindowVisible(h) && !saved.ContainsKey(h) && Native.GetWindowTextLengthW(h) == 0) return;
                 int previous = Native.GetWindowLongW(h, ExIndex);
                 try {
                     Native.Style(h, ExIndex, (previous & ~TaskBits) | Native.ToolWindow);
-                    saved[h] = previous & TaskBits;
+                    if (!saved.ContainsKey(h)) saved[h] = previous & TaskBits;
                     Native.RemoveTaskButton(h);
                 } catch (Win32Exception) { /* A transient window can disappear during creation. */ }
             }
@@ -209,6 +214,24 @@ namespace AliasMode.Workbench {
 
         private int? initialTaskBits;
         private int startupShellChecks;
+        private bool restoreTransitions;
+        private const int TransitionsForcedDisabled = 3;
+
+        // Avoid animating an owned pane from Chromium's saved desktop bounds.
+        // Limit the override to this window and restore its original behaviour on detach.
+        private void SetPaneTransitions(bool disable) {
+            int value;
+            if (disable) {
+                if (!startHidden || Native.DwmGetWindowAttribute(Window, TransitionsForcedDisabled, out value, 4) != 0 ||
+                    value != 0) return;
+                value = 1;
+                restoreTransitions = Native.DwmSetWindowAttribute(Window, TransitionsForcedDisabled, ref value, 4) == 0;
+            } else if (restoreTransitions) {
+                value = 0;
+                Native.DwmSetWindowAttribute(Window, TransitionsForcedDisabled, ref value, 4);
+                restoreTransitions = false;
+            }
+        }
 
         private static long Started(int pid) {
             // Check for PID reuse without enumerating the process list on the
@@ -310,6 +333,7 @@ namespace AliasMode.Workbench {
             extended = RestoreTaskBits(Native.GetWindowLongW(Window, ExIndex));
             initialTaskBits = null;
             Attached = true;
+            SetPaneTransitions(true);
             if (!visible) before.Show = 1;
             else Native.ShowWindow(Window, 0);
             // Exclude this HWND from the shell before creating the host or
@@ -329,7 +353,7 @@ namespace AliasMode.Workbench {
         }
 
         private bool ShouldShow {
-            get { return desk != null && !pane.IsEmpty && desk.Visible && desk.WindowState != FormWindowState.Minimized; }
+            get { return desk != null && !desk.Staging && !pane.IsEmpty && desk.Visible && desk.WindowState != FormWindowState.Minimized; }
         }
 
         internal bool CanReceiveInput {
@@ -373,6 +397,7 @@ namespace AliasMode.Workbench {
         private void OnWindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time) {
             if (hwnd != Window || obj != 0 || child != 0 || !Attached || positioning) return;
             if (kind == Foreground && CanReceiveInput) desk.RememberPane(this);
+            if (kind == ObjectShow && Owned && startHidden) Native.RemoveTaskButton(Window);
             if (kind == MoveStart && Owned)
                 Native.PostMessageW(Window, 0x001F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE
             Pin();
@@ -386,9 +411,9 @@ namespace AliasMode.Workbench {
             Native.RemoveTaskButton(Window);
         }
 
-        internal void CheckStartupButton() {
+        internal void CheckStartupButton(bool staging = false) {
             if (startupShellChecks == 0 || !Owned) return;
-            --startupShellChecks;
+            if (!staging) --startupShellChecks;
             Native.RemoveTaskButton(Window);
         }
 
@@ -408,6 +433,10 @@ namespace AliasMode.Workbench {
                 inner.Top == screen.Top && inner.Right == screen.Right && inner.Bottom == screen.Bottom) return;
             positioning = true;
             try {
+                // Commit final bounds while still hidden, so neither a saved
+                // Chromium placement nor an old pane can paint on first show.
+                if ((current & 0x10000000) == 0 &&
+                    !Native.SetWindowPos(Window, IntPtr.Zero, screen.Left, screen.Top, screen.Width, screen.Height, 0x214)) return;
                 if ((current & 0x21000000) != 0) Native.ShowWindow(Window, 4);
                 // Keep all visible panes in the owner's group, never topmost.
                 Native.SetWindowPos(Window, IntPtr.Zero, screen.Left, screen.Top, screen.Width, screen.Height, 0x254);
@@ -447,6 +476,7 @@ namespace AliasMode.Workbench {
             if (parent != host && parent != IntPtr.Zero && parent != Native.GetDesktopWindow())
                 throw new InvalidOperationException("窗口归属已变化。");
             Native.ShowWindow(Window, 0);
+            SetPaneTransitions(false);
             try {
                 if (host != IntPtr.Zero && parent == host) Native.SetOwner(Window, IntPtr.Zero);
                 Native.Style(Window, StyleIndex, style);

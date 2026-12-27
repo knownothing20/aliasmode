@@ -661,6 +661,7 @@
   "Click to cancel": "點擊取消",
   "Cancel opening {profile}": "取消開啟 {profile}",
   "Opening…": "開啟中…",
+  "Starting {done}/{total}": "正在啟動 {done}/{total}",
   "Optional": "選填",
   "Downloading browser… {percent}%": "正在下載瀏覽器… {percent}%",
   "Browser download progress": "瀏覽器下載進度",

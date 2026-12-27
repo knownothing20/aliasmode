@@ -129,13 +129,12 @@ namespace AliasMode.Workbench {
         private void RevealBatch() {
             if (batchIds.Count == 0) return;
             var now = DateTime.UtcNow;
-            if (now < batchDeadline && (now < revealAfter ||
-                batchIds.Any(id => pending.ContainsKey(id) || starting.Contains(id)))) return;
+            int remaining = batchIds.Count(id => pending.ContainsKey(id) || starting.Contains(id));
+            if (desk != null) desk.ShowProgress(batchIds.Count - remaining);
+            if (remaining > 0 && (now < batchDeadline || desk == null || desk.PaneCount == 0)) return;
+            if (now < revealAfter) return;
             batchIds.Clear();
-            if (desk != null && !desk.Visible) {
-                desk.CheckWindows();
-                if (desk != null) desk.Show();
-            }
+            if (desk != null) desk.FinishStartup();
         }
 
         private void Tick() {
@@ -154,7 +153,18 @@ namespace AliasMode.Workbench {
                     batchIds.UnionWith(fields.Skip(1));
                 foreach (string id in fields.Skip(1)) Request(fields[0], id);
             }
-            RevealBatch();
+            try {
+                // Build the final owner before Chromium starts. Keep the same
+                // HWND from the first progress frame to the selected pane.
+                if (desk == null && batchIds.Count > 0)
+                    OpenDesk(new List<Browser>());
+                RevealBatch();
+            } catch (Exception ex) {
+                ForgetPending();
+                if (desk != null) desk.ReleaseAll();
+                MessageBox.Show(ex.Message, "AliasMode · 单窗口");
+                return;
+            }
             // Use a short interval only while a launch is expected. Never
             // overlap WMI scans or keep polling for windows when idle.
             // Proxy and binary checks can outlast a fixed warm-up. Keep the
@@ -223,7 +233,7 @@ namespace AliasMode.Workbench {
                 }
             } catch (Exception ex) {
                 ForgetPending();
-                if (desk != null && !desk.Visible) desk.Show();
+                if (desk != null) desk.FinishStartup();
                 MessageBox.Show(ex.Message, "AliasMode · 单窗口");
             }
         }
@@ -231,14 +241,13 @@ namespace AliasMode.Workbench {
         private void OpenDesk(List<Browser> batch) {
             try {
                 foreach (var b in batch) b.Prepare();
-                desk = new Desk(batch);
+                desk = new Desk(batch, batchIds.Count);
                 desk.CloseRequested += ForgetPending;
                 desk.FormClosed += delegate {
                     desk = null;
                     ForgetPending();
                 };
-                if (batchIds.Count > 0) desk.Stage();
-                else desk.Show();
+                desk.Show();
             } catch (Exception failure) {
                 desk = null;
                 var errors = new List<Exception> { failure };

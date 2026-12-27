@@ -2,6 +2,18 @@ import type { UiProfile } from "./api.ts";
 
 type WindowProfile = Pick<UiProfile, "id" | "engine" | "chromiumRuntime" | "running">;
 
+// Claim the whole operation synchronously, including the first native "show"
+// and the last refresh. React's disabled state only takes effect on render.
+export function createOpenGate() {
+  let pending = false;
+  return async (start: () => Promise<void>) => {
+    if (pending) return;
+    pending = true;
+    try { await start(); }
+    finally { pending = false; }
+  };
+}
+
 export function canDock(p: WindowProfile | undefined): boolean {
   return p?.engine === "chromium" && p.chromiumRuntime === "aliasmode";
 }

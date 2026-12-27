@@ -194,6 +194,21 @@ namespace AliasMode.Workbench {
         }
 
         static void CheckCancelledClose() {
+            using (var window = new Form())
+            using (var loading = new Desk(new List<Browser>(), 2)) {
+                loading.Show();
+                window.Show();
+                var pane = new Browser(window.Handle, Process.GetCurrentProcess().Id, "pending", "Pending");
+                loading.Append(pane);
+                Require(PostMessage(loading.Handle, 0x0010, IntPtr.Zero, IntPtr.Zero), "Loading close failed");
+                Pump(160);
+                Require(!loading.IsDisposed && pane.Attached && !Native.IsWindowVisible(pane.Window),
+                    "Early close detached an unfinished pane");
+                loading.FinishStartup();
+                Pump(550);
+                Require(loading.IsDisposed && !pane.Alive, "Deferred close was lost");
+                Console.WriteLine("PASS early close waits for startup and closes normally");
+            }
             // A controlled stand-in for a Chromium beforeunload refusal. Do
             // not click through any real site's confirmation prompt.
             using (var first = new Form())
@@ -260,18 +275,8 @@ namespace AliasMode.Workbench {
                 app.Refresh();
                 var host = app.MainWindowHandle;
                 if (staged) {
-                    Require(host == IntPtr.Zero, "Workbench revealed an incomplete group");
-                    IntPtr candidate = IntPtr.Zero;
-                    Native.EnumWindows(delegate(IntPtr h, IntPtr unused) {
-                        int pid, ownerPid;
-                        Native.GetWindowThreadProcessId(h, out pid);
-                        if (!engines.Any(p => p.Id == pid)) return true;
-                        var owner = Native.GetWindow(h, 4);
-                        if (owner != IntPtr.Zero && Native.GetWindowThreadProcessId(owner, out ownerPid) != 0 &&
-                            ownerPid == app.Id && !Native.IsWindowVisible(owner)) candidate = owner;
-                        return candidate == IntPtr.Zero;
-                    }, IntPtr.Zero);
-                    host = candidate;
+                    if (host == IntPtr.Zero) continue;
+                    Require(app.MainWindowTitle.Contains("正在启动"), "Workbench revealed an incomplete group");
                 }
                 if (host == IntPtr.Zero) continue;
                 var group = new HashSet<int>();
@@ -415,9 +420,23 @@ namespace AliasMode.Workbench {
                     Require(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant()
                         == RuntimePin.Sha256, "Unexpected AliasMode Chromium executable");
                 app = StartHost(profiles);
+                IntPtr loadingHost = IntPtr.Zero;
                 if (clicksOnly) {
                     app.StandardInput.WriteLine("open test0 test1 test2");
+                    var coldStart = Stopwatch.StartNew();
+                    do { Pump(25); app.Refresh(); } while (app.MainWindowHandle == IntPtr.Zero && coldStart.ElapsedMilliseconds < 3000);
+                    Require(app.MainWindowHandle != IntPtr.Zero, "No early progress window");
+                    WaitForTitle(app.MainWindowHandle, "0/3");
+                    Console.WriteLine("PASS cold progress 0/3 at {0} ms before browser launch", coldStart.ElapsedMilliseconds);
+                    app.StandardInput.WriteLine("cancel test0 test1 test2");
+                    Pump(750);
+                    app.Refresh();
+                    Require(app.MainWindowHandle == IntPtr.Zero, "Cancelled batch left a loading host");
+                    app.StandardInput.WriteLine("open test0 test1 test2");
                     Pump(8100);
+                    app.Refresh();
+                    loadingHost = app.MainWindowHandle;
+                    Require(loadingHost != IntPtr.Zero, "No progress after delayed launch");
                 }
                 var launchFlags = new Dictionary<int, string>();
                 for (int i = 0; i < 3; i++) {
@@ -431,12 +450,14 @@ namespace AliasMode.Workbench {
                     launchFlags[browser.Id] = flags;
                     ObserveLaunch(app, processes, profiles, clicksOnly);
                     app.StandardInput.WriteLine("ready test" + i);
+                    if (clicksOnly && i < 2) WaitForTitle(loadingHost, (i+1) + "/3");
                 }
                 CheckDocked(app, processes, 3);
                 app.Refresh();
+                if (clicksOnly) Require(app.MainWindowHandle == loadingHost, "Loading host was replaced");
                 Require(app.MainWindowTitle.Contains("#1"), "Batch launch switched away from first profile");
                 CheckManagedActivation(app,processes[0]);
-                Console.WriteLine("PASS hidden staging until all three ready, then one visible host");
+                Console.WriteLine("PASS one progress host, hidden panes until all three ready, then one visible pane");
                 app.StandardInput.Close();
                 Require(app.WaitForExit(5000) && app.ExitCode == 0, "Manager exit failed");
                 Require(Browser.Find(Program.Runtime, profiles).Count == 3, "Manager exit should restore windows");

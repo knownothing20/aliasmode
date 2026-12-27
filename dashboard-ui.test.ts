@@ -888,6 +888,14 @@ test("every row action sits beside Open in the Action cell — nothing hides on 
   expect(styles).toContain(".rowactions { display: inline-flex; align-items: center; justify-content: flex-end;");
 });
 
+test("bulk Open keeps progress visible and excludes already busy profiles from reactivation", () => {
+  expect(app).toContain("const openSelected = () => runOpenOnce(async () =>");
+  expect(app).toContain("disabled={!selected.size || !!openingBatch}");
+  expect(app).toContain('t("Starting {done}/{total}", openingBatch)');
+  expect(app).toContain("setOpeningBatch({ done: ++done, total: ids.length })");
+  expect(app).toContain("selectedOpen.filter(p => canDock(p) && !rowActions.current.has(p.id))");
+});
+
 test("a row's buttons keep their places while its browser opens and closes", () => {
   // Closed: an empty place stands where Bring to front shows; Open and Close have one width.
   expect(app).toContain(') : <span className="iconslot" aria-hidden="true" />}');

@@ -1,5 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
-import { canDock, openInWorkbench, runWorkbenchBatch, workbenchSelection } from "./workbench.ts";
+import { canDock, createOpenGate, openInWorkbench, runWorkbenchBatch, workbenchSelection } from "./workbench.ts";
 // Bun 1.2.21 bundles a named `Fragment` import next to `<>` into an undefined `FragmentN` (blank page in
 // the installed app), so the keyed fragment uses another name.
 import { type CSSProperties, Fragment as KeyedFragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1701,6 +1701,8 @@ function App() {
   /** What each row is doing now. A close that starts during an open replaces it, so only the newest action ends the state. */
   const [busy, setBusy] = useState<Record<string, RowAction>>({});
   const rowActions = useRef(new Map<string, RowAction>());
+  const runOpenOnce = useMemo(createOpenGate, []);
+  const [openingBatch, setOpeningBatch] = useState<{ done: number; total: number } | null>(null);
   const beginRow = (id: string, kind: RowAction["kind"]): RowAction => {
     const action = { kind };
     rowActions.current.set(id, action);
@@ -3340,6 +3342,7 @@ function App() {
     : r.warning;
   const fingerprintPage = language.startsWith("ru") ? "ru" : language.startsWith("zh") ? "zh-cn" : "en";
   const act = async (id: string, fn: (id: string) => Promise<any>, kind: RowAction["kind"] = "working") => {
+    if (kind === "opening" && rowActions.current.has(id)) return;
     setActionErr(null);
     const action = beginRow(id, kind);
     try {
@@ -4272,9 +4275,12 @@ function App() {
     if (!ids.length) return;
     setActionErr(null);
     const actions = new Map(ids.map((id) => [id, beginRow(id, kind)]));
+    let done = 0;
+    if (kind === "opening") setOpeningBatch({ done, total: ids.length });
     const issues: string[] = [];
     const settled: Promise<void>[] = [];
     const run = async (id: string, registered = false) => {
+      const label = profiles.find(p => p.id === id)?.name || id;
       try {
         if (rowActions.current.get(id) !== actions.get(id)) {
           if (registered) await desktopInvoke()!("open_workbench", { profiles: [id], action: "cancel" });
@@ -4282,11 +4288,12 @@ function App() {
         }
         const r = await op(id, registered);
         if (r?.cancelled) return;
-        if (r?.ok === false) issues.push(`${id}: ${r.error || "action failed"}`);
-        else if (r?.warning) issues.push(`${id}: ${actionWarning(r)}`);
+        if (r?.ok === false) issues.push(`${label}: ${r.error || "action failed"}`);
+        else if (r?.warning) issues.push(`${label}: ${actionWarning(r)}`);
       } catch (error) {
-        issues.push(`${id}: ${String(error)}`);
+        issues.push(`${label}: ${String(error)}`);
       } finally {
+        if (kind === "opening") setOpeningBatch({ done: ++done, total: ids.length });
         // Each row is ready again as soon as its own browser is, not when the whole batch ends.
         settled.push(load().finally(() => endRow(id, actions.get(id)!)));
       }
@@ -4308,16 +4315,23 @@ function App() {
     await Promise.all(settled);
     if (issues.length > 0) setActionErr(issues.join("; "));
   };
-  const openSelected = async () => {
-    if (localDesktop && singleWindow) {
-      const running = selectedOpen.filter(canDock).map(p => p.id);
-      if (running.length > 0 && running.length <= 4) {
-        try { await desktopInvoke()!("open_workbench", { profiles: running }); }
-        catch (error) { setActionErr(String(error)); return; }
+  const openSelected = () => runOpenOnce(async () => {
+    const eligible = (p: UiProfile) => !p.running && !p.mobilePersona && !rowActions.current.has(p.id);
+    setOpeningBatch({ done: 0, total: profiles.filter(p => selected.has(p.id) && eligible(p)).length });
+    try {
+      if (localDesktop && singleWindow) {
+        const running = selectedOpen.filter(p => canDock(p) && !rowActions.current.has(p.id)).map(p => p.id);
+        if (running.length > 0 && running.length <= 4) {
+          await desktopInvoke()!("open_workbench", { profiles: running });
+        }
       }
+      await bulkRun(openCountedProfile, eligible, "opening");
+    } catch (error) {
+      setActionErr(String(error));
+    } finally {
+      setOpeningBatch(null);
     }
-    await bulkRun(openCountedProfile, (p) => !p.running && !p.mobilePersona && !busy[p.id], "opening");
-  };
+  });
   const closeSelected = () => bulkRun(closeProfile, (p) => p.running && busy[p.id]?.kind !== "closing", "closing");
   // Saves the preset's settings on each selected profile through the same editor as the Edit dialog.
   const applyPresetToSelected = async () => {
@@ -5252,8 +5266,9 @@ function App() {
             {t("{count} selected", { count: selected.size })}
           </span>
           <button type="button" className="btn ghost" aria-label={t("Clear selection")} onClick={() => setSelected(new Set())}>{t("Clear selection")}</button>
-          <button className="btn primary tip" data-tip={t("Open selected browsers")} disabled={!selected.size} onClick={openSelected}>
-            <Icon name="play" className="sm" />{t("Open")}
+          <button className="btn primary tip" data-tip={t("Open selected browsers")} disabled={!selected.size || !!openingBatch} aria-busy={!!openingBatch} onClick={openSelected}>
+            {openingBatch ? <span className="proxy-spinner" style={{ borderTopColor: "currentColor" }} aria-hidden="true" /> : <Icon name="play" className="sm" />}
+            <span aria-live="polite">{openingBatch ? (openingBatch.total ? t("Starting {done}/{total}", openingBatch) : t("Opening…")) : t("Open")}</span>
           </button>
           {localDesktop && !appMode?.legacyRemote && <button className="btn" type="button" onClick={() => setAiProfiles([...selected])}>
             <Icon name="sync" className="sm" />{spacesLabel}

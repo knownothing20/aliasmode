@@ -75,14 +75,21 @@ namespace AliasMode.Workbench {
         private int active = 0, mode = 1;
         private Browser inputPane;
         private int focusRevision;
-        private bool ready, releasing;
+        private bool ready, releasing, closeWhenReady;
+        private readonly int batchSize;
+        private int completed = -1;
+        private int stagingTicks;
+        internal bool Staging { get; private set; }
+        internal int PaneCount { get { return items.Count; } }
         internal event Action CloseRequested;
         private readonly List<StripButton> tabs = new List<StripButton>();
         private readonly List<StripButton> modes = new List<StripButton>();
         private StripButton detach, release;
 
-        internal Desk(List<Browser> windows) {
+        internal Desk(List<Browser> windows, int pendingCount = 0) {
             items = new List<Browser>(windows);
+            batchSize = pendingCount;
+            Staging = pendingCount > 0;
             Text = "AliasMode · 工作台";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             BackColor = Color.FromArgb(216,224,237);
@@ -95,8 +102,22 @@ namespace AliasMode.Workbench {
                             Math.Min((int)(820*scale), (int)(screen.Height*0.92)));
             StartPosition = FormStartPosition.CenterScreen;
             Controls.Add(bar);
-            MakeTabs();
-            watch.Tick += delegate { CheckWindows(); };
+            if (Staging) {
+                bar.Visible = false;
+                BackColor = StripButton.Surface;
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+                ShowProgress(0);
+            } else MakeTabs();
+            watch.Tick += delegate {
+                if (!Staging) { CheckWindows(); return; }
+                Invalidate(new Rectangle(0, ClientSize.Height / 2 - 110, ClientSize.Width, 220));
+                // Chromium can republish its shell button after attachment.
+                // Keep the post-reveal checks available even on a slow start.
+                if (++stagingTicks % 8 == 0) {
+                    foreach (var b in items) { b.Pin(); b.CheckStartupButton(true); }
+                }
+            };
             Resize += delegate { if (ready) ArrangeSafely(); };
             LocationChanged += delegate { if (ready) SyncPanes(); };
             VisibleChanged += delegate { if (ready) SyncPanes(); };
@@ -115,7 +136,53 @@ namespace AliasMode.Workbench {
             FormClosed += delegate { watch.Dispose(); tips.Dispose(); };
         }
 
+        internal void ShowProgress(int done) {
+            if (!Staging || completed == done) return;
+            completed = done;
+            Text = "AliasMode  ·  " + (closeWhenReady ? "正在关闭 " : "正在启动 ") + completed + "/" + batchSize;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            base.OnPaint(e);
+            if (!Staging) return;
+            var g = e.Graphics;
+            int cx = ClientSize.Width / 2, cy = ClientSize.Height / 2;
+            int d = Math.Min(56, Math.Max(28, Font.Height * 3 / 2));
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var track = new Pen(Color.FromArgb(219,228,249), 4))
+            using (var accent = new Pen(Color.FromArgb(49,100,236), 4)) {
+                accent.StartCap = accent.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                g.DrawEllipse(track, cx-d/2, cy-d-12, d, d);
+                g.DrawArc(accent, cx-d/2, cy-d-12, d, d, (Environment.TickCount & 0x7fffffff) / 3 % 360, 104);
+            }
+            const TextFormatFlags centered = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter;
+            TextRenderer.DrawText(g, closeWhenReady ? "启动完成后将关闭这组窗口" : "正在启动环境   " + completed + " / " + batchSize,
+                Font, new Rectangle(0,cy,ClientSize.Width,Font.Height*2), Color.FromArgb(30,46,78), centered);
+        }
+
+        internal void FinishStartup() {
+            if (!Staging) return;
+            watch.Stop();
+            Staging = false;
+            if (items.Count == 0) { ReleaseAll(); return; }
+            watch.Interval = 600;
+            MakeTabs();
+            bar.Visible = true;
+            CheckWindows();
+            if (!ready) return;
+            watch.Start();
+            if (closeWhenReady) { Close(); return; }
+            SelectLayout(0, 1);
+        }
+
         protected override void WndProc(ref Message message) {
+            if (message.Msg == 0x0010 && Staging && !releasing) {
+                closeWhenReady = true;
+                Text = "AliasMode  ·  正在关闭 " + completed + "/" + batchSize;
+                Invalidate();
+                return;
+            }
             // Handle WM_CLOSE itself. Framework CloseReason varies depending
             // on whether Windows first sent a system-menu command.
             if (message.Msg == 0x0010 && ready && !releasing && items.Count > 0) {
@@ -136,8 +203,8 @@ namespace AliasMode.Workbench {
 
         internal void Stage() {
             if (ready) return;
-            // Force creation of the hidden native parent and attach each
-            // viewport before the workbench can appear on the desktop.
+            // Attach existing windows before the first frame. A cold batch
+            // starts with no panes and keeps this host for subsequent appends.
             if (!IsHandleCreated) CreateHandle();
             foreach (var b in items) b.Attach(this);
             ready = true;
@@ -173,7 +240,7 @@ namespace AliasMode.Workbench {
 
         protected override void OnActivated(EventArgs args) {
             base.OnActivated(args);
-            if (!ready || releasing) return;
+            if (!ready || releasing || Staging) return;
             int revision = ++focusRevision;
             // Wait for WinForms to finish restoring its managed toolbar.
             // Never steal a pending toolbar click or undo a newer selection.
@@ -189,6 +256,7 @@ namespace AliasMode.Workbench {
         protected override void OnShown(EventArgs args) {
             base.OnShown(args);
             if (!ready) return;
+            if (Staging) { watch.Interval = 45; watch.Start(); return; }
             SelectLayout(active, mode);
             if (ready) watch.Start();
         }
@@ -241,7 +309,7 @@ namespace AliasMode.Workbench {
         internal bool ActivateProfile(string id) {
             int index = items.FindIndex(w => w.Id == id && w.Alive);
             if (index < 0 || !ready) return false;
-            if (!Visible) return true;
+            if (Staging || !Visible) return true;
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
             SelectLayout(index, 1);
@@ -262,6 +330,7 @@ namespace AliasMode.Workbench {
                 throw;
             }
             items.Add(b);
+            if (Staging) { b.Pin(); return; }
             MakeTabs();
             if (activate) ActivateProfile(b.Id);
             else ArrangeSafely();
@@ -305,7 +374,7 @@ namespace AliasMode.Workbench {
         }
 
         private void Arrange() {
-            if (!ready) return;
+            if (!ready || Staging || items.Count == 0) return;
             if (WindowState == FormWindowState.Minimized) { SyncPanes(); return; }
             float scale;
             using (var g = CreateGraphics()) scale = g.DpiX / 96f;

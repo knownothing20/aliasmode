@@ -1,5 +1,18 @@
 import { expect, test } from "bun:test";
-import { canDock, openInWorkbench, runWorkbenchBatch, workbenchSelection } from "./workbench.ts";
+import { canDock, createOpenGate, openInWorkbench, runWorkbenchBatch, workbenchSelection } from "./workbench.ts";
+
+test("a double press registers only once, ignores re-entry during launch and unlocks after failures", async () => {
+  const once = createOpenGate();
+  const events: string[] = [];
+  const duplicate = async () => { events.push("duplicate"); };
+  const first = once(() => runWorkbenchBatch(["a", "b"], async () => { events.push("open"); },
+    async id => { events.push(id); await once(duplicate); }, async () => {}));
+  await once(duplicate);
+  await first;
+  await expect(once(async () => { throw new Error("disconnected"); })).rejects.toThrow("disconnected");
+  await once(async () => { events.push("retry"); });
+  expect(events).toEqual(["open", "a", "b", "retry"]);
+});
 
 test("Tauri registers and permits open_workbench only for the loopback dashboard", async () => {
   const rust = await Bun.file(new URL("../src-tauri/src/lib.rs", import.meta.url)).text();

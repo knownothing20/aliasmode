@@ -420,6 +420,7 @@
   "Click to cancel": "Нажмите, чтобы отменить",
   "Cancel opening {profile}": "Отменить открытие профиля {profile}",
   "Opening…": "Открытие…",
+  "Starting {done}/{total}": "Запуск {done}/{total}",
   "Optional": "Необязательно",
   "Downloading browser… {percent}%": "Загрузка браузера… {percent}%",
   "Browser download progress": "Ход загрузки браузера",
