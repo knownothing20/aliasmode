@@ -306,7 +306,7 @@ test("dashboard selects browser for new profiles", () => {
   // Firefox on macOS and Linux. Chromium 155 is AliasMode Chromium on every computer.
   expect(app).toContain('return chromiumRuntime ? "AliasMode Chromium" : "CloakBrowser";');
   expect(app).not.toContain("155 beta");
-  expect(app).toContain('setForm({ ...BLANK_FORM, engine: appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group:');
+  expect(app).toContain('setForm({ ...BLANK_FORM, engine: localDesktop ? "chromium" : appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group:');
   // Chrome version: 155 is the default where this computer can run it, and 146 stays the default
   // elsewhere. 155 works in Local and Cloud, not legacy Remote. Choosing 146 asks for CloakBrowser.
   expect(createModal).toContain('{form.engine === "chromium" && !appMode?.legacyRemote && !appMode?.chromiumRuntime && (');
@@ -1211,3 +1211,13 @@ test("Create and Save check a new proxy first, and stop with a type hint when it
   expect(app).toContain("onSaveAnyway={() => void saveEdit(true)}");
 });
 
+
+test("Windows single-window builds preserve the fork and keep proxy alerts visible", () => {
+  expect(app).toContain('if (singleWindowEdition || !invoke || desktopUpdate?.state !== "available") return;');
+  expect(app).toContain("if (singleWindowEdition || !appMode || restartRequired || desktopUpdateCheckStarted.current) return;");
+  expect(app.match(/!singleWindowEdition && desktopUpdate\?\.state === "available"/g)).toHaveLength(2);
+  expect(app).toContain('!localDesktop && <div className="browser-options"');
+  expect(app).toContain('setBatchProxyEngine(localDesktop ? "chromium" : appMode?.defaultEngine ?? "chromium")');
+  expect(app).toContain("?.moved && <div><ProxyMoved");
+  expect(app).toContain("x.controlsProxy && x.onProxy && <ExtensionProxyWarning");
+});

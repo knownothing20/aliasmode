@@ -1887,7 +1887,8 @@ function App() {
   // The invitation to the Telegram group, once the workspace is on screen.
   const telegram = telegramGroup(language);
   const telegramPrompt = useTelegramPrompt(!!appMode && workspaceReady && !restartRequired && loaded, telegram.key);
-  const localDesktop = appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke();
+  const singleWindowEdition = /Windows/.test(navigator.userAgent) && !!desktopInvoke();
+  const localDesktop = appMode?.mode === "local" && singleWindowEdition;
   const showUsage = localDesktop && !appMode?.legacyRemote && !restartRequired;
   const usage = useProfileUsage(showUsage && loaded && view === "profiles", profiles, dashboardVisible);
   const [usageId, setUsageId] = useState<string | null>(null);
@@ -2128,7 +2129,7 @@ function App() {
 
   const installDesktopUpdate = async () => {
     const invoke = desktopInvoke();
-    if (!invoke || desktopUpdate?.state !== "available") return;
+    if (singleWindowEdition || !invoke || desktopUpdate?.state !== "available") return;
     const onProgress = new Channel<unknown>();
     onProgress.onmessage = (value) => {
       try {
@@ -2885,7 +2886,7 @@ function App() {
   }, [appMode?.mode, cloudAuth?.authenticated, restartRequired, runtimeReadinessAttempt]);
 
   useEffect(() => {
-    if (!appMode || restartRequired || desktopUpdateCheckStarted.current) return;
+    if (singleWindowEdition || !appMode || restartRequired || desktopUpdateCheckStarted.current) return;
     desktopUpdateCheckStarted.current = true;
     void checkDesktopUpdate(false);
   }, [appMode?.mode, restartRequired]);
@@ -3585,7 +3586,7 @@ function App() {
     setBatchProxyDefaultType("http");
     setBatchProxyPrefix("Profile");
     setBatchProxyGroup(group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "");
-    setBatchProxyEngine(appMode?.defaultEngine ?? "chromium");
+    setBatchProxyEngine(localDesktop ? "chromium" : appMode?.defaultEngine ?? "chromium");
     setBatchProxyDeduplicate(false);
     setBatchProxyProgress(null);
     setBatchProxyErr(null);
@@ -3733,7 +3734,7 @@ function App() {
   const openCreate = () => {
     resetCreateProxyCheck();
     const defaultPreset = presets.find((preset) => preset.isDefault);
-    setForm({ ...BLANK_FORM, engine: appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group: group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "", ...(defaultPreset ? presetCreateFields(defaultPreset.settings) : {}) });
+    setForm({ ...BLANK_FORM, engine: localDesktop ? "chromium" : appMode?.defaultEngine ?? "chromium", chromiumRuntime: appMode?.defaultChromiumRuntime ?? "", group: group !== "all" && (!isCloudMode || editableGroups.includes(group)) ? group : "", ...(defaultPreset ? presetCreateFields(defaultPreset.settings) : {}) });
     setProxyPaste("");
     setProxyPasteOk(null);
     setProxyPasteErr(null);
@@ -4788,7 +4789,7 @@ function App() {
         )}
         <div className="brandrow">
           <div className="brand"><AliasLoop />AliasMode</div>
-          {appVersion && <span className="appversion" title={appVersion}>{appVersion}</span>}
+          {appVersion && <span className="appversion" title={appVersion}>{singleWindowEdition ? t("Single window · 82") : appVersion}</span>}
         </div>
         <div className="newrow">
           <button className="btn primary newbtn" data-tip={t("New profile")} title={t("New profile")} disabled={!canEditCloud} onClick={openCreate}>
@@ -5217,7 +5218,7 @@ function App() {
           </button>
         </div>
       )}
-      {desktopUpdate?.state === "available" && (
+      {!singleWindowEdition && desktopUpdate?.state === "available" && (
         <div className="update-banner">
           <Icon name="import" />
           <div className="update-copy">
@@ -5957,6 +5958,7 @@ function App() {
             <header><Icon name="import" className="sm" /><h2>{t("Updates")}</h2></header>
             <div className="card-body">
             <div className="settings-row"><span>{t("Installed version")}</span><strong className="mono">{appVersion || desktopUpdate?.currentVersion || "—"}</strong></div>
+            {singleWindowEdition && <p className="hint">{t("Single-window edition with selected beta.82 changes. Check upstream releases here. Install only a compatible single-window build.")}</p>}
             {desktopUpdateResultSummary && (
               <div
                 className={`update-last-result ${desktopUpdateResultSummary.tone}`}
@@ -5966,21 +5968,21 @@ function App() {
                 <span>{t(desktopUpdateResultSummary.detail)}</span>
               </div>
             )}
-            {desktopUpdate?.state === "upToDate" && <p role="status">{t("AliasMode is up to date.")}</p>}
+            {desktopUpdate?.state === "upToDate" && <p role="status">{singleWindowEdition ? t("No newer upstream release found.") : t("AliasMode is up to date.")}</p>}
             {desktopUpdate?.state === "available" && (
               <>
-                <p role="status">{t("Version {version} is ready. Active browsers will be saved and closed.", { version: desktopUpdate.version })}</p>
+                <p role="status">{singleWindowEdition ? t("Upstream release {version}", { version: desktopUpdate.version }) : t("Version {version} is ready. Active browsers will be saved and closed.", { version: desktopUpdate.version })}</p>
                 <UpdateHighlights version={desktopUpdate.version} highlights={desktopUpdate.highlights} />
               </>
             )}
-            {!desktopUpdate && !desktopUpdateChecking && <p>{t("AliasMode checks for updates when it starts.")}</p>}
+            {!singleWindowEdition && !desktopUpdate && !desktopUpdateChecking && <p>{t("AliasMode checks for updates when it starts.")}</p>}
             {desktopUpdateProgress && <DesktopUpdateProgressView progress={desktopUpdateProgress} />}
             {desktopUpdateErr && <div className="modal-err" role="alert">{t(desktopUpdateErr)}</div>}
             <div className="update-actions">
               <button className="btn" type="button" disabled={desktopUpdateChecking || desktopUpdateInstalling} onClick={() => void checkDesktopUpdate(true)}>
                 <Icon name="refresh" className="sm" />{desktopUpdateChecking ? t("Checking…") : t("Check for updates")}
               </button>
-              {desktopUpdate?.state === "available" && (
+              {!singleWindowEdition && desktopUpdate?.state === "available" && (
                 <button className="btn primary" type="button" disabled={desktopUpdateChecking || desktopUpdateInstalling} onClick={() => void installDesktopUpdate()}>
                   {desktopUpdateInstalling ? t("Updating…") : t("Update now")}
                 </button>
@@ -6555,7 +6557,7 @@ function App() {
                   <PlatformPicker value={form.platform} onChange={(v) => setF("platform", v)} />
                 </label>
               </div>
-              <div className="browser-options" role="radiogroup" aria-label={t("Browser")}>
+              {!localDesktop && <div className="browser-options" role="radiogroup" aria-label={t("Browser")}>
                 {([
                   {
                     engine: "chromium", label: "Chrome",
@@ -6579,7 +6581,7 @@ function App() {
                   </div>
                   );
                 })}
-              </div>
+              </div>}
               {form.engine === "chromium" && !appMode?.legacyRemote && !appMode?.chromiumRuntime && (
                 <label className="fld">
                   <span>{t("Chrome version")}</span>
@@ -7292,13 +7294,13 @@ function App() {
               </div>
 
               <div className="fld-row">
-                <label className="fld grow">
+                {!localDesktop && <label className="fld grow">
                   <span>{t("Browser")}</span>
                   <select value={batchProxyEngine} disabled={batchProxyBusy} onChange={(event) => setBatchProxyEngine(event.target.value as "chromium" | "firefox")}>
                     <option value="chromium">{t("Chrome")}</option>
                     <option value="firefox">{t("Firefox")}</option>
                   </select>
-                </label>
+                </label>}
                 <label className="fld grow">
                   <span>{t("Default proxy type")} <span className="muted">{t("(when omitted)")}</span></span>
                   <select value={batchProxyDefaultType} disabled={batchProxyBusy} onChange={(event) => setBatchProxyDefaultType(event.target.value as ProxyKind)}>

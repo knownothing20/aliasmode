@@ -6,7 +6,7 @@ param([switch]$Smoke, [switch]$Bundle,
 $ErrorActionPreference = "Stop"
 $tauri = (Resolve-Path "$PSScriptRoot\..\..").Path
 $source = Get-Content -LiteralPath "$tauri\..\aliasmode-chromium.ts" -Raw
-$version = [regex]::Match($source,'const OWN_VERSION = "([0-9.]+)"').Groups[1].Value
+$version = [regex]::Match($source,'(?s)const PINS = \{\s+windows: \{[^}]+version: "([0-9.]+)"').Groups[1].Value
 $release = [regex]::Match($source,'const OWN_RELEASE = "([a-z0-9.]+)"').Groups[1].Value
 $hash = [regex]::Match($source,'(?s)const PINS = \{\s+windows: \{[^}]+executableSha256: "([a-f0-9]{64})"').Groups[1].Value
 if (!$version -or !$release -or !$hash) { throw 'Cannot resolve AliasMode Chromium pin' }

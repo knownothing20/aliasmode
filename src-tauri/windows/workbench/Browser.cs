@@ -248,13 +248,18 @@ namespace AliasMode.Workbench {
         // profile databases or CDP. Window detection need not wait on WMI.
         internal static List<Engine> Discover(string runtime, string profiles) {
             var found = new List<Engine>();
-            string exactPath = runtime.Replace("\\", "\\\\").Replace("'", "\\'");
+            // A still-running .81 sidecar can launch the previous pin until the next tray restart.
+            // Keep both exact paths scoped to this installation, never every chrome.exe.
+            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { runtime };
+            if (String.Equals(runtime, Program.Runtime, StringComparison.OrdinalIgnoreCase))
+                allowed.Add(Path.Combine(Program.Root, "runtimes", "chromium-159.0.8154.34-aliasmode.1", "chrome.exe"));
+            var paths = allowed.Select(path => "ExecutablePath='" + path.Replace("\\", "\\\\").Replace("'", "\\'") + "'");
             using (var query = new ManagementObjectSearcher(
-                "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='chrome.exe' AND ExecutablePath='"
-                + exactPath + "'"))
+                "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='chrome.exe' AND ("
+                + String.Join(" OR ", paths) + ")"))
             using (var results = query.Get()) {
                 foreach (ManagementObject item in results) using (item) {
-                    if (!String.Equals(item["ExecutablePath"] as string, runtime, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!allowed.Contains(item["ExecutablePath"] as string)) continue;
                     string command = item["CommandLine"] as string;
                     if (String.IsNullOrEmpty(command)) continue;
                     string[] args = Native.Arguments(command);
