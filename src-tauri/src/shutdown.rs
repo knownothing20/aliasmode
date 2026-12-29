@@ -209,7 +209,7 @@ fn ask_keep_in_tray(
         .show_with_result(move |result| match result {
             MessageDialogResult::Custom(label) if label == KEEP => {
                 let _ = app.state::<TrayState>().save_preference(Some(true));
-                let _ = window.hide();
+                let _ = crate::tray::hide_window(&window);
                 state.in_progress.store(false, Ordering::Release);
             }
             MessageDialogResult::Custom(label) if label == "Quit" => {
@@ -243,7 +243,7 @@ pub fn install_close_handler(
             };
             match (preference, tray_available) {
                 (Some(true), true) => {
-                    let _ = window.hide();
+                    let _ = crate::tray::hide_window(&window);
                     state.in_progress.store(false, Ordering::Release);
                 }
                 (Some(true), false) => {

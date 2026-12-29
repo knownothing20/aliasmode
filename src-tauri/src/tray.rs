@@ -31,9 +31,12 @@ impl TrayState {
 
     /// `Some(true)` keeps AliasMode in the tray, `Some(false)` quits, `None` asks on close.
     pub fn preference(&self) -> Option<bool> {
-        fs::read(&self.settings_path)
-            .ok()
-            .and_then(|bytes| parse_preference(&bytes))
+        match fs::read(&self.settings_path) {
+            Ok(bytes) => parse_preference(&bytes),
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
+            Err(_) => None,
+        }
     }
 
     pub fn save_preference(&self, value: Option<bool>) -> Result<(), String> {
@@ -50,6 +53,37 @@ fn parse_preference(bytes: &[u8]) -> Option<bool> {
     value.get("closeToTray")?.as_bool()
 }
 
+// Keep the dashboard and any unsaved edits alive. This hint only affects the
+// dashboard WebView2, never the profile browsers or the automation service.
+#[cfg(windows)]
+fn dashboard_memory(window: &WebviewWindow, hidden: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+    let _ = window.with_webview(move |webview| unsafe {
+        let controller = webview.controller();
+        let _ = controller.SetIsVisible(!hidden);
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(view) = core.cast::<ICoreWebView2_19>() {
+                let _ = view.SetMemoryUsageTargetLevel(if hidden {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                });
+            }
+        }
+    });
+}
+
+pub fn hide_window(window: &WebviewWindow) -> tauri::Result<()> {
+    window.hide()?;
+    #[cfg(windows)]
+    dashboard_memory(window, true);
+    Ok(())
+}
+
 pub fn show_window(window: &WebviewWindow) {
     // A --background start hides itself on each page load until a reveal is requested.
     window
@@ -58,6 +92,8 @@ pub fn show_window(window: &WebviewWindow) {
         .0
         .store(true, Ordering::Release);
     let _ = window.unminimize();
+    #[cfg(windows)]
+    dashboard_memory(window, false);
     let _ = window.show();
     let _ = window.set_focus();
 }
@@ -182,6 +218,20 @@ pub fn set_close_to_tray(
 #[cfg(test)]
 mod tests {
     use super::parse_preference;
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_default_only_applies_to_missing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let tray = super::TrayState::new(dir.path());
+        assert_eq!(tray.preference(), Some(true));
+        for explicit in [Some(false), Some(true), None] {
+            tray.save_preference(explicit).unwrap();
+            assert_eq!(tray.preference(), explicit);
+        }
+        std::fs::write(&tray.settings_path, b"bad").unwrap();
+        assert_eq!(tray.preference(), None);
+    }
 
     #[test]
     fn reads_only_a_versioned_boolean() {

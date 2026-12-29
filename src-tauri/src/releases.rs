@@ -1000,8 +1000,7 @@ pub async fn update_now(
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Ok(()) => {
             record_update_failure(&data_dir, &handoff.id, UpdateFailureReason::InstallerLaunch);
-            let _ = window.show();
-            let _ = window.set_focus();
+            crate::tray::show_window(&window);
             restart_after_install_failure(app, "the installer returned unexpectedly");
             Err(INSTALL_FAILED.to_owned())
         }
@@ -1020,8 +1019,7 @@ pub async fn update_now(
         Err(UpdatePreparationError::Install(error)) => {
             record_update_failure(&data_dir, &handoff.id, UpdateFailureReason::InstallerLaunch);
             log_update_failure(&data_dir, &expected_version, "install", &error);
-            let _ = window.show();
-            let _ = window.set_focus();
+            crate::tray::show_window(&window);
             restart_after_install_failure(app, error);
             Err(INSTALL_FAILED.to_owned())
         }

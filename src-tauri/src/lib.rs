@@ -465,10 +465,50 @@ fn tile_places(count: i32, area_width: i32, area_height: i32) -> Vec<(i32, i32, 
         .collect()
 }
 
-// Keep one private stdin stream for the lifetime of this desktop process. No
-// listening port or shared command file, even when several rows open together.
+// A single private command stream per live workbench. Retire an empty host
+// only if it has processed every command sent under the same lock.
+struct WorkbenchHost {
+    process: std::process::Child,
+    sent: u64,
+}
+
 #[derive(Default)]
-struct Workbench(std::sync::Mutex<Option<std::process::Child>>);
+struct Workbench(Arc<std::sync::Mutex<Option<WorkbenchHost>>>);
+
+fn idle_ack(line: &str, sent: u64) -> bool {
+    sent != 0 && line.strip_prefix("idle ").and_then(|s| s.parse().ok()) == Some(sent)
+}
+
+impl Workbench {
+    fn watch(&self, pid: u32, output: std::process::ChildStdout) {
+        use std::io::{BufRead, BufReader};
+        let slot = Arc::downgrade(&self.0);
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let Some(slot) = slot.upgrade() else { break };
+                let Ok(mut guard) = slot.lock() else { break };
+                let Some(host) = guard.as_mut() else { break };
+                if host.process.id() != pid {
+                    break;
+                }
+                if !idle_ack(&line, host.sent) {
+                    continue;
+                }
+                // EOF is the normal shutdown signal. Allow the old process to
+                // release its WinForms singleton before another open can race it.
+                drop(host.process.stdin.take());
+                for _ in 0..50 {
+                    if let Ok(Some(_)) = host.process.try_wait() {
+                        *guard = None;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                break;
+            }
+        });
+    }
+}
 
 #[tauri::command]
 fn open_workbench(
@@ -499,8 +539,13 @@ fn open_workbench(
         .map_err(|e| e.to_string())?
         .with_file_name("aliasmode-workbench.exe");
     let mut child = workbench.0.lock().map_err(|_| "Workbench is busy")?;
-    if let Some(process) = child.as_mut() {
-        if process.try_wait().map_err(|e| e.to_string())?.is_some() {
+    if let Some(host) = child.as_mut() {
+        if host
+            .process
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
             *child = None;
         }
     }
@@ -508,22 +553,30 @@ fn open_workbench(
         if verb == "cancel" {
             return Ok(());
         }
-        *child = Some(
-            std::process::Command::new(host)
-                .arg("--managed")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("Cannot open workbench: {e}"))?,
-        );
+        let mut process = std::process::Command::new(host)
+            .arg("--managed")
+            .env("ALIASMODE_WORKBENCH_IDLE_NOTIFY", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Cannot open workbench: {e}"))?;
+        if let Some(output) = process.stdout.take() {
+            workbench.watch(process.id(), output);
+        }
+        *child = Some(WorkbenchHost { process, sent: 0 });
     }
-    let stream = child
+    let host = child.as_mut().ok_or("Workbench disconnected")?;
+    let stream = host
+        .process
+        .stdin
         .as_mut()
-        .and_then(|p| p.stdin.as_mut())
         .ok_or("Workbench disconnected")?;
     let line = format!("{} {}\n", verb, profiles.join(" "));
     stream
         .write_all(line.as_bytes())
-        .map_err(|e| format!("Workbench disconnected: {e}"))
+        .map_err(|e| format!("Workbench disconnected: {e}"))?;
+    host.sent += 1;
+    Ok(())
 }
 
 #[tauri::command]
@@ -571,6 +624,15 @@ async fn pick_storage_directory(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_latest_workbench_idle_notice_can_retire_the_host() {
+        assert!(super::idle_ack("idle 3", 3));
+        for stale in ["idle 2", "idle 4", "bad", "idle 3 extra"] {
+            assert!(!super::idle_ack(stale, 3));
+        }
+        assert!(!super::idle_ack("idle 0", 0));
+    }
+
     #[test]
     fn tiles_fill_the_screen_and_stay_on_it() {
         assert_eq!(
@@ -812,9 +874,7 @@ pub fn run() {
                 .0
                 .store(true, Ordering::Release);
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+                tray::show_window(&window);
             }
         }))
         .plugin(tauri_plugin_shell::init())
@@ -1093,10 +1153,9 @@ pub fn run() {
             tray::install(app.handle());
             shutdown::install_close_handler(app.handle().clone(), window.clone(), sidecar, origin);
             if app.state::<RevealRequested>().0.load(Ordering::Acquire) {
-                let _ = window.show();
-                let _ = window.set_focus();
+                tray::show_window(&window);
             } else if background {
-                window.hide()?;
+                tray::hide_window(&window)?;
             }
             if let Err(error) =
                 update_attempt::reconcile_after_startup(&default_data_dir, &update_relaunch)

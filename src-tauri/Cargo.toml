@@ -43,6 +43,8 @@ url = "2.5.7"
 zeroize = "1.8.2"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "=0.38.2"
+windows-core = "=0.61.2"
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

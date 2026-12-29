@@ -44,6 +44,8 @@ namespace AliasMode.Workbench {
         }
         private Desk desk;
         private volatile bool ended;
+        private bool notifyIdle = Environment.GetEnvironmentVariable("ALIASMODE_WORKBENCH_IDLE_NOTIFY") == "1";
+        private long processed, notified;
 
         internal Managed(string root, TextReader input) {
             profiles = root;
@@ -148,6 +150,7 @@ namespace AliasMode.Workbench {
             }
             string command;
             while (commands.TryDequeue(out command)) {
+                processed++;
                 string[] fields = command.Split(' ');
                 if (desk == null && fields[0] == "open" && fields.Length > 2)
                     batchIds.UnionWith(fields.Skip(1));
@@ -179,6 +182,16 @@ namespace AliasMode.Workbench {
                 if (scan != null && scan.IsCompleted) {
                     if (scan.IsFaulted) System.Diagnostics.Debug.WriteLine(scan.Exception);
                     scan = null;
+                }
+                // Only the writer can know whether another command is in flight.
+                // Stay alive until it acknowledges this exact sequence by closing stdin.
+                if (notifyIdle && desk == null && scan == null && starting.Count == 0 &&
+                    batchIds.Count == 0 && commands.IsEmpty && notified != processed) {
+                    notified = processed;
+                    try {
+                        Console.Out.WriteLine("idle " + processed.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        Console.Out.Flush();
+                    } catch (IOException) { notifyIdle = false; }
                 }
                 return;
             }
