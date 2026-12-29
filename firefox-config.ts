@@ -21,11 +21,31 @@ const generatorAssetInputs = [
   ["input-network-definition.zip", inputNetworkDefinitionPath],
   ["header-network-definition.zip", headerNetworkDefinitionPath],
 ] as const;
+// Bun 1.2 on Windows can only read these embedded files via Bun.file().
+// Keep the small compressed inputs ready for the synchronous creation API.
 const generatorAssets = Object.fromEntries(await Promise.all(generatorAssetInputs.map(async ([name, source]) => {
   return [name, Buffer.from(await Bun.file(source).arrayBuffer())] as const;
 })));
-(globalThis as typeof globalThis & { __aliasmodeGeneratorAssets?: Record<string, Buffer> }).__aliasmodeGeneratorAssets = generatorAssets;
-const { fromBrowserforge, generateFingerprint } = await import("camoufox-js/dist/fingerprints.js");
+
+type FirefoxGenerator = typeof import("camoufox-js/dist/fingerprints.js");
+let generator: FirefoxGenerator | undefined;
+
+// Camoufox expands its statistical model at module initialization. Chromium and
+// stored profiles need only the shared helpers in this file. Keep the synchronous
+// creation API and make the embedded assets available before the first require.
+function firefoxGenerator(): FirefoxGenerator {
+  if (generator) return generator;
+  const host = globalThis as typeof globalThis & { __aliasmodeGeneratorAssets?: Record<string, Buffer> };
+  const previous = host.__aliasmodeGeneratorAssets;
+  host.__aliasmodeGeneratorAssets = generatorAssets;
+  try {
+    generator = require("camoufox-js/dist/fingerprints.js") as FirefoxGenerator;
+    return generator;
+  } finally {
+    if (previous === undefined) delete host.__aliasmodeGeneratorAssets;
+    else host.__aliasmodeGeneratorAssets = previous;
+  }
+}
 
 interface GraphicsIdentity {
   weight: number;
@@ -79,25 +99,34 @@ function fitThreads(config: Record<string, JsonValue>, os: PersonaOs, intelMac: 
  * the ones stock Firefox reports and enforces on every Mac (GLContext.cpp, bug 1544446).
  * An Intel Mac shows its own Intel or AMD card instead (intelMac).
  */
-const graphicsIdentities = await (async (): Promise<Record<PersonaOs | "intelMac", GraphicsIdentity[]>> => {
-  const database = Database.deserialize(new Uint8Array(await Bun.file(webglDataPath).arrayBuffer()));
-  const rows = database
-    .prepare("SELECT renderer, data, win, mac, lin FROM webgl_fingerprints ORDER BY vendor, renderer, data")
-    .all() as Array<{ renderer: string; data: string; win: number; mac: number; lin: number }>;
-  database.close();
+type GraphicsCatalog = Record<PersonaOs | "intelMac", GraphicsIdentity[]>;
+const graphicsData = new Uint8Array(await Bun.file(webglDataPath).arrayBuffer());
+let catalog: GraphicsCatalog | undefined;
+function graphicsCatalog(): GraphicsCatalog {
+  if (catalog) return catalog;
+  const database = Database.deserialize(graphicsData);
+  let rows: Array<{ renderer: string; data: string; win: number; mac: number; lin: number }>;
+  try {
+    rows = database
+      .prepare("SELECT renderer, data, win, mac, lin FROM webgl_fingerprints ORDER BY vendor, renderer, data")
+      .all() as typeof rows;
+  } finally {
+    database.close();
+  }
   const forSystem = (column: "win" | "mac" | "lin", accept = (_keys: Record<string, JsonValue>) => true) => rows.flatMap((row) => {
     const { webGl2Enabled, ...keys } = JSON.parse(row.data) as Record<string, JsonValue>;
     return row[column] > 0 && webGl2Enabled === true && !/SwiftShader|Basic Render/i.test(row.renderer) && accept(keys)
       ? [{ weight: row[column], keys }]
       : [];
   });
-  return {
+  catalog = {
     windows: forSystem("win"),
     macos: forSystem("mac", isAppleGraphics),
     linux: forSystem("lin"),
     intelMac: forSystem("mac", (keys) => isIntelMacGraphics(keys)),
   };
-})();
+  return catalog;
+}
 
 const GPU_VENDOR_CARDS: Record<string, RegExp> = {
   nvidia: /NVIDIA|GeForce/, intel: /Intel/, amd: /\bAMD\b|\bATI\b|Radeon/, apple: /^Apple/, qualcomm: /Qualcomm|Adreno/,
@@ -109,6 +138,7 @@ const GPU_VENDOR_CARDS: Record<string, RegExp> = {
  * system has any: pages draw on this computer's GPU.
  */
 export function graphicsIdentity(platformOs: PersonaOs, seed: number, gpuVendor?: string): Record<string, JsonValue> {
+  const graphicsIdentities = graphicsCatalog();
   const pattern = gpuVendor ? GPU_VENDOR_CARDS[gpuVendor] : undefined;
   const family = pattern
     ? graphicsIdentities[platformOs].filter((option) => pattern.test(`${option.keys["webGl:vendor"]} ${option.keys["webGl:renderer"]}`))
@@ -118,6 +148,7 @@ export function graphicsIdentity(platformOs: PersonaOs, seed: number, gpuVendor?
 
 /** The card of a macOS profile on an Intel Mac: one of that Mac's GPU vendor when it is known. */
 function intelMacGraphicsIdentity(seed: number, vendor?: MacGraphicsVendor): Record<string, JsonValue> {
+  const graphicsIdentities = graphicsCatalog();
   const options = graphicsIdentities.intelMac.filter((option) => isIntelMacGraphics(option.keys, vendor));
   return pickGraphics(options.length ? options : graphicsIdentities.intelMac, seed);
 }
@@ -198,6 +229,7 @@ export function createFirefoxProfileConfig(
   seed?: number,
   gpuVendor?: string,
 ): FirefoxProfileConfig {
+  const { fromBrowserforge, generateFingerprint } = firefoxGenerator();
   // The chosen size is the screen. The window opens at the app's usual fraction of it.
   const windowSize = launchWindowSize(screenWidth, screenHeight);
   const options = { browsers: ["firefox" as const], operatingSystems: [platformOs] };

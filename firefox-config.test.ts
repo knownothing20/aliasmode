@@ -7,6 +7,30 @@ import macVoiceLists from "./firefox-data/mac-voices.json";
 import { encodePortableProfile, decodePortableProfile } from "./portable-profile.ts";
 import type { FirefoxProfileConfig, JsonValue, Profile } from "./types.ts";
 
+test("Chromium startup keeps the Firefox model cold until a Firefox profile needs it", () => {
+  // Use a fresh module cache regardless of the preceding tests' profile types.
+  const probe = Bun.spawnSync([process.execPath, "-e", `
+    const model = require.resolve("camoufox-js/dist/fingerprints.js");
+    const { buildNewProfile } = await import("./create.ts");
+    const create = engine => buildNewProfile({ engine, name: "test" }, () => false);
+    const cold = !require.cache[model];
+    create("chromium");
+    const chromium = !require.cache[model];
+    const firefox = create("firefox");
+    const loaded = require.cache[model];
+    create("firefox");
+    console.log(JSON.stringify({
+      cold, chromium, firefox: !!firefox.firefox?.config,
+      reused: !!loaded && loaded === require.cache[model],
+      released: !Object.hasOwn(globalThis, "__aliasmodeGeneratorAssets"),
+    }));
+  `], { cwd: import.meta.dir });
+  expect(probe.exitCode).toBe(0);
+  expect(JSON.parse(probe.stdout.toString())).toEqual({
+    cold: true, chromium: true, firefox: true, reused: true, released: true,
+  });
+}, 20_000);
+
 function profile(fingerprintSeed: number, config: Record<string, JsonValue> = {}, runtimeVersion = "156.0.1-beta.36"): Profile {
   return {
     id: `firefox-${fingerprintSeed}`, accId: "", name: "", group: "", username: "", password: "", twofa: "",
