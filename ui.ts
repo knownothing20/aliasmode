@@ -914,6 +914,25 @@ export async function handleUiRequest(
   }
 
   // Warning only: under storage pressure both engines evict saved site data.
+  const usage = pathname.match(/^\/ui\/api\/profiles\/([^/]+)\/(disk-usage|clear-cache)$/);
+  if (usage && ((usage[2] === "disk-usage" && req.method === "GET") ||
+      (usage[2] === "clear-cache" && req.method === "POST" && new URL(req.url).searchParams.get("scope") === "browser"))) {
+    if (remote || options.cloudBrowser || options.appConfig?.read().mode === "cloud")
+      return noStoreJson({ ok: false, error: "Local profiles only" }, 403);
+    const id = usage[1]!;
+    if (!isSafeProfileId(id)) return noStoreJson({ ok: false, error: PROFILE_ID_ERROR }, 400);
+    if (!store.getProfile(id)) return noStoreJson({ ok: false, error: "Unknown profile" }, 404);
+    try {
+      if (req.method === "GET") return noStoreJson({ ok: true, usage: await launcher.profileUsage(id) });
+      const rejected = rejectUntrustedJsonMutation(req);
+      if (rejected) return rejected;
+      if ((await req.json())?.confirm !== id) return noStoreJson({ ok: false, error: "Confirmation required" }, 400);
+      return noStoreJson({ ok: true, cleared: await launcher.clearDashboardCache(id) });
+    } catch {
+      return noStoreJson({ ok: false, error: "Profile unavailable or busy" }, 409);
+    }
+  }
+
   if (pathname === "/ui/api/disk-space" && req.method === "GET") {
     const freeBytes = launcher.dataDriveFreeBytes();
     return noStoreJson({ ok: true, freeBytes, low: freeBytes !== null && freeBytes < LOW_DISK_SPACE_BYTES });

@@ -13,6 +13,7 @@ import "./community.css";
 import { AgentHost } from "./agent.tsx";
 import { TabControls } from "./spaces.tsx";
 import { PoolButton } from "./ai-pool.tsx";
+import { compareUsage, formatUsage, usageSummary, UsageDialog, useProfileUsage } from "./profile-usage.tsx";
 import { TelegramPrompt, telegramGroup, useTelegramPrompt } from "./community.tsx";
 import { HeartIcon, SupportPanel, SupportPromptCard, SupporterBadge, DEFAULT_SUPPORT_CENTS, isActiveSupporter, supportBonusCents, supporterOf, tiersOf, useSupportPrompt, useSupportStatus, type SupportSource } from "./support.tsx";
 import { ProxiesPage, ProxyMoved, changeProxyIp, newExitText, proxyProblemCount, ProxyToolsError, proxyRequest, useProxyAutoCheck, type ProxyFilter } from "./proxies.tsx";
@@ -241,6 +242,7 @@ const MAX_CUSTOM_NO = 12;
 const COLUMNS = [
   { key: "no", label: "No.", sort: true, width: 84 },
   { key: "name", label: "Name", sort: true, width: 220 },
+  { key: "usage", label: "Disk usage", sort: true, width: 124 },
   { key: "group", label: "Group", sort: true, width: 168 },
   { key: "platform", label: "Platform", sort: true, width: 128 },
   { key: "tags", label: "Tags", sort: false, width: 140 },
@@ -1878,6 +1880,11 @@ function App() {
   const telegram = telegramGroup(language);
   const telegramPrompt = useTelegramPrompt(!!appMode && workspaceReady && !restartRequired && loaded, telegram.key);
   const localDesktop = appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke();
+  const showUsage = localDesktop && !appMode?.legacyRemote && !restartRequired;
+  const usage = useProfileUsage(showUsage && loaded && view === "profiles", profiles);
+  const [usageId, setUsageId] = useState<string | null>(null);
+  const usageProfile = showUsage && view === "profiles" && profiles.find(p => p.id === usageId);
+  const usageTotal = useMemo(() => usageSummary(profiles, usage.sizes), [profiles, usage.sizes]);
   const rtcMode = appMode?.webRtcMode ?? "relay";
   const rtcLabels = {
     relay: t("Privacy · relay only (default)"),
@@ -3097,13 +3104,14 @@ function App() {
     });
     // Only the chosen column decides the order: opening or closing a browser never moves its row.
     return matched.sort((a, b) => {
+      if (sort.key === "usage") return compareUsage(usage.sizes.get(a.id), usage.sizes.get(b.id), sort.dir) || a.id.localeCompare(b.id);
       const left = sortField(a, sort.key);
       const right = sortField(b, sort.key);
       if (left < right) return -sort.dir;
       if (left > right) return sort.dir;
       return a.id.localeCompare(b.id);
     });
-  }, [profiles, group, sharedOnly, sharedProfiles, selectedScope, q, sort, numbering]);
+  }, [profiles, group, sharedOnly, sharedProfiles, selectedScope, q, sort, numbering, usage.sizes]);
 
   const profilePageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const visibleProfilePage = Math.min(profilePage, profilePageCount - 1);
@@ -3130,7 +3138,7 @@ function App() {
   const nodesRef = useDismiss<HTMLDivElement>(nodesOpen, () => setNodesOpen(false));
   const exportRef = useDismiss<HTMLDivElement>(exportOpen, () => setExportOpen(false));
 
-  const columnVisible = (key: ColumnKey) => key === "action" || !hiddenCols.has(key);
+  const columnVisible = (key: ColumnKey) => key === "action" || ((key !== "usage" || showUsage) && !hiddenCols.has(key));
   const toggleColumn = (key: ColumnKey) =>
     setHiddenCols((current) => {
       const next = new Set(current);
@@ -3202,6 +3210,7 @@ function App() {
     setSort((current) => (current.key === key ? { key, dir: current.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
   const refreshRoster = async () => {
     setRefreshing(true);
+    if (showUsage) usage.refresh();
     try { await Promise.all([load(), isCloudMode ? loadTeam() : Promise.resolve()]); } finally { setRefreshing(false); }
   };
   useEffect(() => {
@@ -5095,7 +5104,7 @@ function App() {
             {colsOpen && (
               <div className="popover below-right">
                 <div className="pop-head">{t("Visible columns")}</div>
-                {COLUMNS.filter((column) => column.key !== "action").map((column) => (
+                {COLUMNS.filter((column) => column.key !== "action" && (showUsage || column.key !== "usage")).map((column) => (
                   <label className="pop-item" key={column.key}>
                     <input type="checkbox" checked={columnVisible(column.key)} onChange={() => toggleColumn(column.key)} />
                     {column.key === "group" && isCloudMode ? t("Folder") : t(column.label)}
@@ -5440,6 +5449,7 @@ function App() {
                 // lookup cannot miss; a silent fallback here would renumber
                 // rows wrongly if that invariant ever broke.
                 const no = numbering.get(p.id)!;
+                const size = usage.sizes.get(p.id);
                 // Running rows are editable too: an open Cloud profile is edited
                 // live through the local cache. Only rows locked by ANOTHER
                 // session stay read-only — that writer owns the profile.
@@ -5502,6 +5512,14 @@ function App() {
                           )}
                         </span>
                       </span>
+                    </td>
+                  )}
+                  {columnVisible("usage") && (
+                    <td className="col-usage">
+                      <button type="button" className="usage-link" onClick={() => setUsageId(p.id)}
+                        title={t("Disk usage") + " · " + p.name}>
+                        {size ? (size.partial ? "≥ " : "") + formatUsage(size.total) : size === null ? t("Unavailable") : "…"}
+                      </button>
                     </td>
                   )}
                   {columnVisible("group") && (
@@ -5683,9 +5701,17 @@ function App() {
           </div>
         )}
 
+        {usageProfile && <UsageDialog key={usageProfile.id} profile={usageProfile} value={usage.sizes.get(usageProfile.id)}
+          busy={!!busy[usageProfile.id]} refresh={usage.refresh} dismiss={() => setUsageId(null)} />}
         <footer className="statusbar">
           <span className="stat"><b>{profiles.length}</b> {t("profiles")}</span>
           <span className="stat"><StatusDot running={runningCount > 0} /><b>{runningCount}</b> {t("running")}</span>
+          {showUsage && <span className="stat" title={t("Profile files only. Shared browser binaries are excluded.")}>
+            {t("All profiles on disk")}
+            {usage.scanning && <span className="proxy-spinner" aria-hidden="true" />}
+            <b>{usageTotal.pending ? t("Measuring…") : !usageTotal.measured && usageTotal.incomplete ? t("Unavailable")
+              : (usageTotal.incomplete ? "≥ " : "") + formatUsage(usageTotal.bytes)}</b>
+          </span>}
           {diag && (
             <span className="diag" onClick={() => setShowDiag((s) => !s)}>
               {t("Diagnose · last {time}", { time: diagWhen ?? "" })}

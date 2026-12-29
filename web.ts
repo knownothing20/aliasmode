@@ -413,7 +413,9 @@ export function serveDashboard(opts: DashboardServerOptions) {
     },
     fetch: async (req, server) => {
       const reqUrl = new URL(req.url);
-      if ((reqUrl.pathname.startsWith("/ui/api/tray/") || reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
+      const localUsage = /^\/ui\/api\/profiles\/[^/]+\/disk-usage$/.test(reqUrl.pathname) ||
+        (/^\/ui\/api\/profiles\/[^/]+\/clear-cache$/.test(reqUrl.pathname) && reqUrl.searchParams.get("scope") === "browser");
+      if ((localUsage || reqUrl.pathname.startsWith("/ui/api/tray/") || reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
         || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/")
         || reqUrl.pathname === "/ui/api/storage" || reqUrl.pathname.startsWith("/ui/api/storage/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {

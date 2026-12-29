@@ -29,6 +29,7 @@ import {
   statfsSync,
 } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
+import { clearBrowserCache, measureProfile, type ProfileUsage } from "./profile-usage.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { dlopen, ptr } from "bun:ffi";
 import type { CookieRecord, LaunchInfo, LaunchPersona, Profile, ProxySpec } from "./types.ts";
@@ -1027,6 +1028,7 @@ export class Launcher {
   private relays = new Map<string, ProxyRelay>(); // auth-injecting proxy relay per running authed-proxy profile
   /** Post-stop cache deletes still running, so a relaunch never races its own cache dirs. */
   private cacheClears = new Map<string, Promise<void>>();
+  private usageScans = new Map<string, Promise<ProfileUsage>>();
   /** Proxied browser websocket generations verified by this manager process. */
   /** Full profile + launch generations certified by this manager process. */
   private certifiedLaunches = new Map<string, string>();
@@ -1165,6 +1167,34 @@ export class Launcher {
       throw new Error(`profile user-data directory escapes configured root for id ${JSON.stringify(profileId)}`);
     }
     return dir;
+  }
+
+  async profileUsage(id: string): Promise<ProfileUsage> {
+    if (this.cacheClears.has(id)) await this.cacheCleanupSettled(id);
+    const profile = this.store.getProfile(id);
+    if (!profile) throw new Error("Unknown profile");
+    const pending = this.usageScans.get(id);
+    if (pending) return pending;
+    const scan = measureProfile(this.userDataDir(id), profile.engine === "firefox");
+    this.usageScans.set(id, scan);
+    try { return await scan; }
+    finally { this.usageScans.delete(id); }
+  }
+
+  async clearDashboardCache(id: string): Promise<boolean> {
+    const profile = this.store.getProfile(id);
+    if (!profile || this.profileDeletionBlocked(id)) throw new Error("Profile unavailable");
+    // Launch and profile deletion already wait on cacheClears. Claim the
+    // slot before the first await, including while a previous scan drains.
+    const task = (async () => {
+      await this.usageScans.get(id)?.catch(() => {});
+      return clearBrowserCache(this.userDataDir(id), profile.engine === "firefox",
+        () => !!this.store.getProfile(id) && !this.store.getLaunch(id) && !this.procs.has(id));
+    })();
+    const lock = task.then(() => {}, () => {});
+    this.cacheClears.set(id, lock);
+    try { return await task; }
+    finally { if (this.cacheClears.get(id) === lock) this.cacheClears.delete(id); }
   }
 
   /** Free bytes on the drive that holds profile data; null when it cannot be read. */

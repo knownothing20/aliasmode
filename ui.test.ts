@@ -45,6 +45,48 @@ function store(): ProfileStore {
   return s;
 }
 
+test("profile usage measures only the requested folder and scoped cleanup keeps browser state", async () => {
+  const s = store();
+  const id = "k1d0cd11";
+  const root = mkdtempSync(join(tmpdir(), "am-usage-"));
+  const launcher = new Launcher({ store: s, dataRoot: root });
+  const url = "http://localhost/ui/api/profiles/" + id;
+  const read = async () => handleUiRequest(new Request(url + "/disk-usage"), launcher, s);
+  const clear = async (confirm = id, origin = "http://localhost") =>
+    handleUiRequest(new Request(url + "/clear-cache?scope=browser", {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: JSON.stringify({ confirm }),
+    }), launcher, s);
+  try {
+    const unused = (await read())!;
+    expect(unused.headers.get("cache-control")).toContain("no-store");
+    expect((await unused.json() as any).usage.total).toBe(0);
+    for (const [path, bytes] of [
+      ["Default/Cache/Cache_Data/page", 100], ["Default/Code Cache/js/code", 12],
+      ["Default/Network/Cookies", 5], ["Default/Network/Cookies-wal", 4],
+      ["Default/IndexedDB/site/file", 7], ["Default/Service Worker/CacheStorage/offline", 13],
+      ["Default/Local Storage/app", 11], ["Default/History", 1], ["Local State", 3],
+    ] as const) {
+      const file = join(root, id, path);
+      mkdirSync(join(file, ".."), { recursive: true });
+      writeFileSync(file, Buffer.alloc(bytes));
+    }
+    writeFileSync(join(root, "shared"), "never counted");
+    const before = (await (await read())!.json() as any).usage;
+    expect(before).toEqual({ total: 156, cache: 112, cookies: 9, sites: 31, other: 4, partial: false });
+    expect((await clear("wrong"))!.status).toBe(400);
+    expect((await clear(id, "http://elsewhere.test"))!.status).toBe(403);
+    s.recordLaunch({ profileId: id, pid: 1, debugPort: 9412, ws: "ws://fixture", startedAt: 1 });
+    expect((await clear())!.status).toBe(409);
+    expect(existsSync(join(root, id, "Default/Cache/Cache_Data/page"))).toBe(true);
+    s.clearLaunch(id);
+    expect(await (await clear())!.json()).toEqual({ ok: true, cleared: true });
+    expect((await (await read())!.json() as any).usage).toEqual({ ...before, total: 44, cache: 0 });
+    expect((await handleUiRequest(new Request(url.replace(id, "unknown") + "/disk-usage"), launcher, s))!.status).toBe(404);
+    expect((await handleUiRequest(new Request(url.replace(id, "bad%2Fname") + "/disk-usage"), launcher, s))!.status).toBe(400);
+    expect((await handleUiRequest(new Request(url + "/disk-usage"), launcher, s, {} as any))!.status).toBe(403);
+  } finally { s.close(); }
+});
+
 function firefoxProfile(s: ProfileStore, id: string): Profile {
   const base = s.getProfile("k1d0cd11")!;
   return {

@@ -557,6 +557,22 @@ export async function fetchHealth(): Promise<HealthResult> {
 
 export interface DiskSpace { freeBytes: number | null; low: boolean }
 
+export async function fetchProfileUsage(id: string, signal: AbortSignal): Promise<import("../profile-usage.ts").ProfileUsage> {
+  const path = `/ui/api/profiles/${encodeURIComponent(id)}/disk-usage`;
+  const body = await apiJson(await fetch(path, { signal, cache: "no-store" }), path);
+  if (!body.ok || !Number.isFinite(body.usage?.total)) throw new Error("Usage unavailable");
+  return body.usage;
+}
+
+export async function clearProfileBrowserCache(id: string): Promise<boolean> {
+  const path = `/ui/api/profiles/${encodeURIComponent(id)}/clear-cache?scope=browser`;
+  const body = await apiJson(await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: id }),
+  }), path);
+  if (!body.ok) throw new Error("Cache cleanup unavailable");
+  return body.cleared === true;
+}
+
 export async function fetchDiskSpace(): Promise<DiskSpace> {
   const path = "/ui/api/disk-space";
   const body = await apiJson(await fetch(path), path);

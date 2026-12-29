@@ -462,11 +462,12 @@ test("manual Cloud refresh reloads folder access as well as profiles", async () 
   const source = app.slice(app.indexOf("  const refreshRoster ="), app.indexOf("  useEffect(() => {", app.indexOf("  const refreshRoster =")));
   for (const cloud of [false, true]) {
     const calls: string[] = [];
-    const refresh = new Function("load", "loadTeam", "isCloudMode", "setRefreshing", `${source}\nreturn refreshRoster;`)(
+    const refresh = new Function("load", "loadTeam", "isCloudMode", "setRefreshing", "showUsage", "usage", `${source}\nreturn refreshRoster;`)(
       async () => { calls.push("profiles"); }, async () => { calls.push("team"); }, cloud, () => {},
+      !cloud, { refresh: () => calls.push("usage") },
     );
     await refresh();
-    expect(calls).toEqual(cloud ? ["profiles", "team"] : ["profiles"]);
+    expect(calls).toEqual(cloud ? ["profiles", "team"] : ["usage", "profiles"]);
   }
 });
 
