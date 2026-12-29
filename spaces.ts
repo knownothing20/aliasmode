@@ -115,9 +115,13 @@ export class Spaces {
   private readonly pool:AiPool;
   private tasks = new Map<string, Task>();
   private closing = false;
-  private timer: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setInterval>;
   constructor(private options: Options) {
     this.pool=new AiPool(options.presetsPath ? join(dirname(options.presetsPath),"ai-pool.json") : undefined);
+  }
+
+  private ensureTimer() {
+    if (this.closing || this.timer) return;
     this.timer = setInterval(() => this.tick(), 5000);
     this.timer.unref?.();
   }
@@ -185,6 +189,7 @@ export class Spaces {
       view.acquiredAt=Date.now();
       const task: Task = { view, owner, lastUse: Date.now() };
       this.tasks.set(view.id, task);
+      this.ensureTimer();
       task.work = this.setup(task, url, launch, tabId as string | undefined);
       return { ...view };
     });
@@ -412,6 +417,7 @@ export class Spaces {
                 !tabs.some(t=>t.tabId===params.tabId && t.origin===new URL(platforms.gemini.url).origin))
               throw new SpaceError("请选择当前环境中的 Gemini 用量标签");
             this.pool.watch(id,params.tabId,lease.ws,lease.generation);
+            this.ensureTimer();
           } finally { await lease.release(); }
           await this.refreshUsage(id,true);
         }
@@ -437,7 +443,10 @@ export class Spaces {
       const candidates=this.options.profiles().filter(row=>row.running).map(row=>row.id);
       const pick=this.pool.select(owner,p,id,excluded,candidates,
         key=>this.tasks.size<8 && !this.busy(key) && !this.pool.pending(key), params.wait===true);
-      if (!pick.id) return {queued:true,position:pick.position,until:pick.until};
+      if (!pick.id) {
+        this.ensureTimer();
+        return {queued:true,position:pick.position,until:pick.until};
+      }
       const [task]=this.start({profileIds:[pick.id],url:platforms[p].url},false,owner,p);
       return {task,reused:false};
     }
@@ -518,6 +527,11 @@ export class Spaces {
 
   tick(now = Date.now()) {
     this.pool.expire(now);
+    if (!this.tasks.size && !this.pool.needsTimer()) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+      return;
+    }
     for (const t of this.tasks.values()) {
       if (t.view.cleanupPending) continue;
       if (now - t.lastUse >= 30 * 60_000) { void this.stop(t).catch(() => {}); continue; }

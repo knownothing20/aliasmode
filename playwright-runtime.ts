@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 export const PLAYWRIGHT_PROTOCOL_VERSION = 1;
@@ -356,9 +356,20 @@ export async function verifyPlaywrightRuntime(root?: string): Promise<void> {
   const files = runtime.kind === "packaged"
     ? [runtime.workerPath, runtime.nodeExecutable]
     : [runtime.workerPath];
+  // Verify readability through EOF without retaining an entire node.exe
+  // (~83 MiB on Windows) in the long-lived dashboard's allocator.
+  const chunk = Buffer.allocUnsafe(256 * 1024);
   for (const path of files) {
     try {
-      await readFile(path);
+      const file = await open(path, "r");
+      try {
+        if (!(await file.stat()).isFile()) throw new Error("Expected a regular runtime file");
+        while ((await file.read(chunk, 0, chunk.length, null)).bytesRead > 0) {
+          // The same buffer is reused for both files.
+        }
+      } finally {
+        await file.close();
+      }
     } catch {
       const action = runtime.kind === "source" ? "; run `bun install --frozen-lockfile`" : "";
       throw new Error(`${runtime.kind} Playwright runtime is incomplete${action}`);

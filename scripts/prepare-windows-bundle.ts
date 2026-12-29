@@ -152,6 +152,7 @@ export async function compileSidecar(cwd: string, output: string, target = WINDO
     process.execPath,
     "build",
     "--compile",
+    ...(target.startsWith("bun-windows-") ? ["--compile-exec-argv=--smol"] : []),
     `--target=${target}`,
     ...SIDECAR_BUILD_FLAGS,
     // One program for the sidecar and the MCP helper; Cargo builds the aliasmode-mcp launcher.

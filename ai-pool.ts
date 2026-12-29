@@ -71,6 +71,7 @@ export class AiPool {
   unwatch(id:string) { this.watches.delete(id); }
   watchesTab(id:string,tab:unknown) { return this.watches.get(id)?.tabId===tab && !!tab; }
   watched() { return this.watches.keys(); }
+  needsTimer() { return this.watches.size > 0 || this.queue.length > 0; }
   pending(id:string) { return this.watches.get(id)?.active; }
   async refresh(id:string,current:(id:string,ws:string,g?:LaunchGeneration)=>boolean,force=false) {
     const w=this.watches.get(id);

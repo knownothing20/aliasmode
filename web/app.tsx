@@ -1799,13 +1799,21 @@ function App() {
   const [sync, setSync] = useState<SyncState | null>(null);
   const [syncOpen, setSyncOpen] = useState(false);
   const syncing = !!sync;
+  const [dashboardVisible, setDashboardVisible] = useState(() => !document.hidden);
   useEffect(() => {
+    const update = () => setDashboardVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    update();
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  useEffect(() => {
+    if (!dashboardVisible) return;
     let live = true;
     const read = () => void fetchSync().then((value) => { if (live) setSync(value); }, () => {});
     read();
     const timer = syncing ? setInterval(read, 2000) : undefined;
     return () => { live = false; clearInterval(timer); };
-  }, [syncing]);
+  }, [syncing, dashboardVisible]);
   const [bulkExt, setBulkExt] = useState(""); // extension chosen for bulk assign
   // Update-from-file modal (export → edit → re-upload, matched by id)
   const [showUpdate, setShowUpdate] = useState(false);
@@ -1881,7 +1889,7 @@ function App() {
   const telegramPrompt = useTelegramPrompt(!!appMode && workspaceReady && !restartRequired && loaded, telegram.key);
   const localDesktop = appMode?.mode === "local" && /Windows/.test(navigator.userAgent) && !!desktopInvoke();
   const showUsage = localDesktop && !appMode?.legacyRemote && !restartRequired;
-  const usage = useProfileUsage(showUsage && loaded && view === "profiles", profiles);
+  const usage = useProfileUsage(showUsage && loaded && view === "profiles", profiles, dashboardVisible);
   const [usageId, setUsageId] = useState<string | null>(null);
   const usageProfile = showUsage && view === "profiles" && profiles.find(p => p.id === usageId);
   const usageTotal = useMemo(() => usageSummary(profiles, usage.sizes), [profiles, usage.sizes]);
@@ -2971,26 +2979,37 @@ function App() {
   }, [groupExtensionDefaults, groupDefaultName]);
 
   const rowsMoving = Object.values(busy).some((action) => action.kind !== "working");
+  const refreshOnReveal = useRef(false);
   useEffect(() => {
+    if (!dashboardVisible) {
+      refreshOnReveal.current = true;
+      return;
+    }
     if (!appMode || !workspaceReady || restartRequired) return;
+    if (refreshOnReveal.current) {
+      refreshOnReveal.current = false;
+      pollRoster();
+    }
     // Faster while a profile opens or closes, so its row shows the new state at once.
     const t = setInterval(pollRoster, rowsMoving ? 1000 : REFRESH_MS);
     return () => clearInterval(t);
-  }, [appMode?.mode, restartRequired, workspaceReady, rowsMoving]);
+  }, [appMode?.mode, restartRequired, workspaceReady, rowsMoving, dashboardVisible]);
 
   // Both browsers delete saved site data when the profiles drive is almost full.
   useEffect(() => {
+    if (!dashboardVisible) return;
     let live = true;
     const check = () => void fetchDiskSpace().then((next) => { if (live) setDiskSpace(next); }).catch(() => {});
     check();
     const timer = setInterval(check, 60_000);
     return () => { live = false; clearInterval(timer); };
-  }, []);
+  }, [dashboardVisible]);
 
   // Browser runtime downloads: read once when the profile count changes (a new profile
   // starts its download), then every second while one runs or a row is busy opening.
   const anyBusy = Object.values(busy).some(Boolean);
   useEffect(() => {
+    if (!dashboardVisible) return;
     let live = true;
     let timer: number | undefined;
     const poll = () => {
@@ -3005,12 +3024,12 @@ function App() {
     };
     poll();
     return () => { live = false; window.clearTimeout(timer); };
-  }, [anyBusy, profiles.length]);
+  }, [anyBusy, profiles.length, dashboardVisible]);
 
   // Live 2FA code in the Edit modal: fetch the current TOTP, count it down
   // locally, and refetch when the window rolls over.
   useEffect(() => {
-    if (!editId || isCloudMode) { setEditTotp(null); return; }
+    if (!dashboardVisible || !editId || isCloudMode) { setEditTotp(null); return; }
     let alive = true;
     const tick = async () => {
       try {
@@ -3027,7 +3046,7 @@ function App() {
       });
     }, 1000);
     return () => { alive = false; clearInterval(timer); };
-  }, [editId, isCloudMode]);
+  }, [editId, isCloudMode, dashboardVisible]);
 
   const folders = useMemo<FolderInfo[]>(() => {
     if (isCloudMode) return team?.folders.filter((folder) => !folder.archivedAt) ?? [];

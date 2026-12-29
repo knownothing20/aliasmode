@@ -26,14 +26,21 @@ export function usageSummary(rows: Pick<UiProfile, "id">[], sizes: Sizes) {
   return { bytes, incomplete, pending, measured };
 }
 
-export function useProfileUsage(enabled: boolean, profiles: UiProfile[]) {
+export function useProfileUsage(enabled: boolean, profiles: UiProfile[], visible = true) {
   const [sizes, setSizes] = useState<Sizes>(new Map());
   const [revision, setRevision] = useState(0);
   const [scanning, setScanning] = useState(false);
   // Roster polling replaces objects even when nothing changed. Only rescan
   // after an actual lifecycle change, entering the list or a manual refresh.
   const roster = enabled ? profiles.map(p => p.id + ":" + Number(p.running)).sort().join(",") : "";
+  const completed = useRef<string | null>(null);
   useEffect(() => {
+    const key = JSON.stringify([roster, revision]);
+    if (!roster) completed.current = null;
+    if (!visible || completed.current === key) {
+      setScanning(false);
+      return;
+    }
     if (!roster) { setSizes(new Map()); setScanning(false); return; }
     const controller = new AbortController();
     const { signal } = controller;
@@ -52,10 +59,10 @@ export function useProfileUsage(enabled: boolean, profiles: UiProfile[]) {
         }
       };
       await Promise.all([worker(), worker()]);
-      if (!signal.aborted) { setSizes(next); setScanning(false); }
+      if (!signal.aborted) { completed.current = key; setSizes(next); setScanning(false); }
     }, 350);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [roster, revision]);
+  }, [roster, revision, visible]);
   return { sizes, scanning, refresh: () => setRevision(n => n + 1) };
 }
 

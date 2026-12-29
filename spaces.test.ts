@@ -75,6 +75,25 @@ function claim(spaces:Spaces,owner:Owner,args:Record<string,unknown>={}) {
   return spaces.request("claim",{provider:"gemini",wait:true,...args},false,owner) as Promise<any>;
 }
 
+test("idle Spaces sleeps until work arrives and keeps the timer for queued callers",async()=>{
+  const {spaces}=fixture();
+  const active=()=>Boolean((spaces as unknown as {timer?:unknown}).timer);
+  expect(active()).toBe(false);
+  await enroll(spaces,"0");
+  const first=await claim(spaces,alice);
+  expect(active()).toBe(true);
+  expect((await claim(spaces,bob)).queued).toBe(true);
+  await spaces.request("stop",{id:first.task.id},true);
+  spaces.tick();
+  expect(active()).toBe(true);
+  await spaces.request("cancel",{provider:"gemini"},false,bob);
+  spaces.tick();
+  expect(active()).toBe(false);
+  await claim(spaces,alice);
+  expect(active()).toBe(true);
+  await spaces.shutdown();
+});
+
 test("MCP thread isolation also covers old tool names, task views and tab discovery",async()=>{
   const {spaces,log}=fixture();
   const args={profileIds:["0"],url};
