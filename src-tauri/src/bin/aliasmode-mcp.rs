@@ -60,18 +60,13 @@ fn run(mut command: Command) -> std::io::Error {
 /// Windows has no exec: run the helper as a child with the same stdio and exit with its code.
 #[cfg(windows)]
 fn run(mut command: Command) -> std::io::Error {
-    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use std::os::windows::process::CommandExt;
     use windows::Win32::{
-        Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT},
+        Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT},
         System::{
             Console::{
                 GetConsoleWindow, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
                 STD_OUTPUT_HANDLE,
-            },
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
             },
             Threading::CREATE_NO_WINDOW,
         },
@@ -93,9 +88,37 @@ fn run(mut command: Command) -> std::io::Error {
     if unsafe { GetConsoleWindow() }.is_invalid() {
         command.creation_flags(CREATE_NO_WINDOW.0);
     }
+    if command.get_args().eq([MCP_MODE, "spaces"]) {
+        return match spaces::run(command) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => error,
+        };
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return error,
+    };
+    supervise(&child);
+    match child.wait() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
+    }
+}
+
+#[cfg(windows)]
+#[path = "mcp/spaces.rs"]
+mod spaces;
+
+#[cfg(windows)]
+fn supervise(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        },
     };
     // A client that ends this process also ends the helper, as when the helper was this process.
     // The helper's own children (the Node host and the desktop app) stay outside this job.
@@ -115,10 +138,6 @@ fn run(mut command: Command) -> std::io::Error {
                 let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
             }
         }
-    }
-    match child.wait() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => error,
     }
 }
 
