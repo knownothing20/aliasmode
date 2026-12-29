@@ -217,6 +217,8 @@ interface Active {
 }
 
 export class AgentRunner {
+  hasActiveRuns(): boolean { return this.active.size > 0; }
+
   private readonly active = new Map<string, Active>();
   private readonly helpers = new Map<string, { session: AgentToolSession; timer?: ReturnType<typeof setTimeout> }>();
   private readonly ephemeralSecrets = new Map<string, Set<string>>();

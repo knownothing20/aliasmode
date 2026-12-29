@@ -31,6 +31,7 @@ import {
   verifyPlaywrightRuntime,
 } from "./playwright-runtime.ts";
 import { serveDashboard, serveDesktopAutomationApi } from "./web.ts";
+import { TrayIdle } from "./desktop-idle.ts";
 import { LifecycleAdmissionController, type LifecycleAdmissionOptions } from "./lifecycle-admission.ts";
 import { HubClient } from "./hub-client.ts";
 import { RemoteCoordinator } from "./remote.ts";
@@ -91,6 +92,7 @@ import {
   agentControlNonce,
   desktopHealthMetadata,
   desktopReadyRecord,
+  dashboardVisibility,
   isDesktopShutdownCommand,
   type DesktopHealthMetadata,
 } from "./desktop-runtime.ts";
@@ -346,9 +348,11 @@ function attachDesktopControl(
 ): void {
   let input = "";
   let exiting = false;
+  const tray = process.platform === "win32" ? new TrayIdle(() => runtime.idleForTray()) : undefined;
   const shutdown = () => {
     if (exiting) return;
     exiting = true;
+    tray?.setHidden(false);
     void runtime.shutdown()
       .then(() => {
         process.stdout.write(
@@ -374,6 +378,8 @@ function attachDesktopControl(
       const line = input.slice(0, newline).trim();
       input = input.slice(newline + 1);
       if (credentials.handleLine(line)) continue;
+      const hidden = dashboardVisibility(line, health.instance);
+      if (!exiting && hidden !== undefined) tray?.setHidden(hidden);
       if (isDesktopShutdownCommand(line, health.instance)) shutdown();
     }
   });

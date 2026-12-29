@@ -127,6 +127,7 @@ export class Spaces {
   }
 
   busy(id: string) { return [...this.tasks.values()].some(t => t.view.profileId === id); }
+  hasBackgroundWork() { return this.tasks.size > 0 || this.pool.needsTimer(); }
   list() { return [...this.tasks.values()].map(t => ({ ...t.view })); }
 
   private presets(): SpacePreset[] {

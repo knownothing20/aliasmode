@@ -15,6 +15,8 @@ const SETTINGS_FILE: &str = "tray.json";
 pub struct TrayState {
     settings_path: PathBuf,
     created: AtomicBool,
+    #[cfg(windows)]
+    visibility_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl TrayState {
@@ -22,6 +24,8 @@ impl TrayState {
         Self {
             settings_path: data_dir.join(SETTINGS_FILE),
             created: AtomicBool::new(false),
+            #[cfg(windows)]
+            visibility_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -58,14 +62,28 @@ fn parse_preference(bytes: &[u8]) -> Option<bool> {
 #[cfg(windows)]
 fn dashboard_memory(window: &WebviewWindow, hidden: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     };
     use windows_core::Interface;
+    let app = window.app_handle();
+    let epoch = app
+        .state::<TrayState>()
+        .visibility_epoch
+        .fetch_add(1, Ordering::AcqRel)
+        + 1;
+    if let Some(sidecar) = app.try_state::<SidecarSupervisor>() {
+        sidecar.dashboard_hidden(hidden);
+    }
     let _ = window.with_webview(move |webview| unsafe {
         let controller = webview.controller();
         let _ = controller.SetIsVisible(!hidden);
         if let Ok(core) = controller.CoreWebView2() {
+            if !hidden {
+                if let Ok(view) = core.cast::<ICoreWebView2_3>() {
+                    let _ = view.Resume();
+                }
+            }
             if let Ok(view) = core.cast::<ICoreWebView2_19>() {
                 let _ = view.SetMemoryUsageTargetLevel(if hidden {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
@@ -74,6 +92,42 @@ fn dashboard_memory(window: &WebviewWindow, hidden: bool) {
                 });
             }
         }
+    });
+    if !hidden {
+        return;
+    }
+    // Defer suspension so quick close/reopen and background startup can settle.
+    // Keep the WebView alive, including unsaved forms. The server owns schedules.
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let app = window.app_handle().clone();
+        if app
+            .state::<TrayState>()
+            .visibility_epoch
+            .load(Ordering::Acquire)
+            != epoch
+            || window.is_visible().unwrap_or(true)
+        {
+            return;
+        }
+        let _ = window.with_webview(move |webview| unsafe {
+            if app
+                .state::<TrayState>()
+                .visibility_epoch
+                .load(Ordering::Acquire)
+                != epoch
+            {
+                return;
+            }
+            if let Ok(core) = webview.controller().CoreWebView2() {
+                if let Ok(view) = core.cast::<ICoreWebView2_3>() {
+                    let handler =
+                        webview2_com::TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = view.TrySuspend(&handler);
+                }
+            }
+        });
     });
 }
 

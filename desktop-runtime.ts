@@ -33,6 +33,8 @@ interface PendingCredentialRequest {
 }
 
 interface ManagedServer {
+  readonly pendingRequests?: number;
+  hasBackgroundWork?(): boolean;
   stop(closeActiveConnections?: boolean): void | Promise<void>;
   stopScripts?(): Promise<void>;
 }
@@ -102,6 +104,15 @@ export function isDesktopShutdownCommand(line: string, nonce: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function dashboardVisibility(line: string, nonce: string): boolean | undefined {
+  if (!NONCE_RE.test(nonce)) return;
+  try {
+    const msg = JSON.parse(line);
+    if (msg?.protocol === DESKTOP_PROTOCOL && msg.command === "dashboard-visibility" &&
+        msg.nonce === nonce && typeof msg.hidden === "boolean") return msg.hidden;
+  } catch { /* Ignore malformed control messages. */ }
 }
 
 export class DesktopCredentialBridge {
@@ -232,6 +243,15 @@ export class ManagedDesktopRuntime {
   private shutdownInFlight: Promise<void> | null = null;
 
   constructor(private readonly options: ManagedDesktopRuntimeOptions) {}
+
+  idleForTray(): boolean {
+    if (this.shutdownInFlight) return false;
+    const { server, automationServer, admission, store, remoteShutdown } = this.options;
+    const { inFlight, queued } = admission.stats();
+    return !remoteShutdown && !inFlight && !queued && !server.pendingRequests &&
+      !automationServer?.pendingRequests && server.hasBackgroundWork?.() === false &&
+      store.listLaunches().length === 0;
+  }
 
   shutdown(): Promise<void> {
     if (!this.shutdownInFlight) this.shutdownInFlight = this.runShutdown();

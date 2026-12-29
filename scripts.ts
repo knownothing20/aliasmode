@@ -307,6 +307,10 @@ interface ActiveRun {
 const MAX_RETAINED_FINISHED_RUNS = 20;
 
 export class ScriptSupervisor {
+  hasActiveRuns(): boolean {
+    return [...this.runs.values()].some(run => run.view.status !== "finished");
+  }
+
   private readonly runs = new Map<string, ActiveRun>();
   private latestRunId?: string;
   /** Profile IDs currently owned by an executing profile worker across all concurrent runs. */

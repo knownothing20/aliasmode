@@ -110,6 +110,16 @@ impl SidecarSupervisor {
             .map_err(|_| "could not write to the owned sidecar".to_owned())
     }
 
+    #[cfg(windows)]
+    pub fn dashboard_hidden(&self, hidden: bool) {
+        if !self.0.shutting_down.load(Ordering::Acquire) {
+            let _ = self.write_control(&serde_json::json!({
+                "protocol": PROTOCOL, "command": "dashboard-visibility",
+                "nonce": self.0.nonce, "hidden": hidden,
+            }));
+        }
+    }
+
     pub fn request_shutdown(&self) -> Result<(), String> {
         if self.0.shutting_down.swap(true, Ordering::AcqRel) {
             return Ok(());

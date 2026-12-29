@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { TrayIdle } from "./desktop-idle.ts";
 import {
   DESKTOP_PROTOCOL,
   DesktopCredentialBridge,
   ManagedDesktopRuntime,
   agentControlNonce,
+  dashboardVisibility,
   desktopHealthMetadata,
   desktopReadyRecord,
   isDesktopShutdownCommand,
@@ -16,6 +18,68 @@ const NONCE = "ab".repeat(32);
 function admission(inFlight = 0, queued = 0): any {
   return { stats: () => ({ inFlight, queued }) };
 }
+
+test("only the owning desktop can signal a visibility change", () => {
+  const message = { protocol: DESKTOP_PROTOCOL, command: "dashboard-visibility", nonce: NONCE, hidden: true };
+  expect(dashboardVisibility(JSON.stringify(message), NONCE)).toBe(true);
+  expect(dashboardVisibility(JSON.stringify({ ...message, hidden: false }), NONCE)).toBe(false);
+  for (const bad of [{ nonce: "" }, { nonce: "01".repeat(32) }, { protocol: "bad" },
+    { command: "shutdown" }, { hidden: "false" }, { hidden: null }]) {
+    expect(dashboardVisibility(JSON.stringify({ ...message, ...bad }), NONCE)).toBeUndefined();
+  }
+  expect(dashboardVisibility("null", NONCE)).toBeUndefined();
+  expect(dashboardVisibility("?", NONCE)).toBeUndefined();
+});
+
+test("tray release waits for idle, cancels on wake and runs only once per hide", async () => {
+  let busy = true;
+  let passes = 0;
+  const tray = new TrayIdle(() => !busy, () => { passes++; }, 5, 5);
+  tray.setHidden(true);
+  await Bun.sleep(25);
+  expect(passes).toBe(0);
+  tray.setHidden(false);
+  busy = false;
+  await Bun.sleep(20);
+  expect(passes).toBe(0);
+  tray.setHidden(true);
+  await Bun.sleep(25);
+  tray.setHidden(true);
+  await Bun.sleep(25);
+  expect(passes).toBe(1);
+  tray.setHidden(false);
+  tray.setHidden(true);
+  tray.setHidden(false);
+  await Bun.sleep(20);
+  expect(passes).toBe(1);
+});
+
+test("tray idle excludes running browsers, transitions, requests, tasks and shutdown", async () => {
+  const server = { stop() {}, pendingRequests: 0, hasBackgroundWork: () => false };
+  const automationServer = { stop() {}, pendingRequests: 0 };
+  const launches: { profileId: string }[] = [];
+  const options = { server, automationServer, admission: admission(),
+    store: { listLaunches: () => launches, close() {} }, launcher: { stop: async () => true } };
+  const runtime = new ManagedDesktopRuntime(options);
+  expect(runtime.idleForTray()).toBe(true);
+  for (const endpoint of [server, automationServer]) {
+    endpoint.pendingRequests++;
+    expect(runtime.idleForTray()).toBe(false);
+    endpoint.pendingRequests--;
+  }
+  launches.push({ profileId: "local" });
+  expect(runtime.idleForTray()).toBe(false);
+  launches.pop();
+  for (const busy of [admission(1), admission(0, 1)]) {
+    expect(new ManagedDesktopRuntime({ ...options, admission: busy }).idleForTray()).toBe(false);
+  }
+  server.hasBackgroundWork = () => true;
+  expect(runtime.idleForTray()).toBe(false);
+  server.hasBackgroundWork = () => false;
+  expect(new ManagedDesktopRuntime({ ...options, server: { stop() {} } }).idleForTray()).toBe(false);
+  await runtime.shutdown();
+  expect(runtime.idleForTray()).toBe(false);
+});
 
 test("desktop health metadata requires a nonce, version, and root", () => {
   expect(desktopHealthMetadata({}, undefined)).toBeNull();

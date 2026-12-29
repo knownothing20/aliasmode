@@ -493,6 +493,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
   log(`dashboard + API on http://${hostname}:${server.port}  (UI at /, AliasMode Local API under /api; AdsPower-compatible)`);
   return Object.assign(server, {
     scriptBusy,
+    hasBackgroundWork: () => !!(runtimeMode !== "local" || opts.remote || opts.cloudBrowser ||
+      runner?.hasActiveRuns() || agent?.hasActiveRuns() || spaces?.hasBackgroundWork() || synchronizer.status()),
     stopScripts: () => Promise.all([spaces?.shutdown(), scheduler ? scheduler.shutdown() : scripts?.runner.shutdown(), agent?.shutdown(), synchronizer.stop()]).then(() => {}),
   });
 }
