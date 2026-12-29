@@ -1,3 +1,6 @@
+import { providerIds } from "./ai-platforms.ts";
+import catalog from "./contracts/spaces-tools.json";
+import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
 import { expect, test } from "bun:test";
 import { sharedSpacesRequest, SHARED_SPACES_PATH } from "./shared-spaces.ts";
 import { AgentControlHub, type AgentControlDeps } from "./agent-control.ts";
@@ -40,4 +43,14 @@ test("shared calls use separate sessions and can never dispatch another control 
   release();
   expect(await (await slow).json()).toMatchObject({ok:true,result:{value:"c"}});
   expect(ops).toEqual(["pool","pool"]);
+});
+
+test("Windows and SDK discovery share valid, unique tools and all registered providers", () => {
+  const tools = catalog.map(tool => ToolSchema.parse(tool));
+  expect<unknown>(tools).toEqual(catalog);
+  expect(new Set(tools.map(t => t.name)).size).toBe(tools.length);
+  for (const name of ["space_claim", "space_cancel"]) {
+    expect(tools.find(t => t.name === name)?.inputSchema.properties?.provider)
+      .toEqual({ type: "string", enum: providerIds });
+  }
 });

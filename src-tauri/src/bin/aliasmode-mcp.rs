@@ -1,4 +1,4 @@
-//! `aliasmode-mcp` starts the MCP helper that ships inside the `aliasmode-sidecar` program.
+//! Windows Spaces runs natively. Other commands launch the bundled sidecar.
 //!
 //! AI clients and Remote MCP start this file by its installed path. It keeps that path and passes
 //! the arguments, the environment, stdin, stdout, stderr and the exit code through unchanged.
@@ -89,7 +89,7 @@ fn run(mut command: Command) -> std::io::Error {
         command.creation_flags(CREATE_NO_WINDOW.0);
     }
     if command.get_args().eq([MCP_MODE, "spaces"]) {
-        return match spaces::run(command) {
+        return match spaces::run() {
             Ok(code) => std::process::exit(code),
             Err(error) => error,
         };

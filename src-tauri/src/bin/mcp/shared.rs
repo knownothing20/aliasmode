@@ -6,7 +6,7 @@ use hmac::{Hmac, Mac};
 use reqwest::blocking::{Client, Response};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use std::{env, fs, io::Read, path::PathBuf, time::Duration};
+use std::{env, fs, io::Read, path::PathBuf, sync::Arc, time::Duration};
 use wire::{valid_nonce, RuntimeDescriptor, RUNTIME_FILE, RUNTIME_PROTOCOL};
 
 const OFFLINE: &str = "请先打开新版 AliasMode 单窗口版并使用本地工作区";
@@ -98,11 +98,11 @@ fn owner(key: &[u8; 32], meta: &Value) -> (&'static str, String) {
 
 pub struct Bridge {
     client: Client,
-    key: zeroize::Zeroizing<[u8; 32]>,
+    key: Arc<zeroize::Zeroizing<[u8; 32]>>,
 }
 
 impl Bridge {
-    pub fn new() -> Result<Self, reqwest::Error> {
+    pub fn new(key: Arc<zeroize::Zeroizing<[u8; 32]>>) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -111,10 +111,7 @@ impl Bridge {
             .timeout(Duration::from_secs(120))
             .pool_max_idle_per_host(0)
             .build()?;
-        Ok(Self {
-            client,
-            key: zeroize::Zeroizing::new(rand::random()),
-        })
+        Ok(Self { client, key })
     }
 
     fn invoke(&self, op: &str, params: &Value) -> Result<Value, String> {
@@ -166,16 +163,12 @@ impl Bridge {
         }
     }
 
-    pub fn call(&self, params: &Value, known: bool) -> Value {
+    pub fn call(&self, params: &Value) -> Value {
         let op = params["name"]
             .as_str()
             .and_then(|s| s.strip_prefix("space_"))
             .unwrap_or("");
-        let result = if known {
-            self.invoke(op, params)
-        } else {
-            Err("Unknown Space tool".to_string())
-        };
+        let result = self.invoke(op, params);
         let (text, failed) = match result {
             Ok(value) => {
                 let failed = op=="click" && value["outcome"].as_str().is_some_and(|v|v!="executed");
