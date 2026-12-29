@@ -328,7 +328,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
   agentControlDeps.spaces = spaces;
   const scriptBusy = (profileId: string) => !!(runner?.usesProfile(profileId) || spaces?.busy(profileId));
   const automationOpts = { ...opts, scriptBusy };
-  const scheduler = library && runner ? new Scheduler({ root: opts.paths!.root, runner, scope: () => library.scope(), isOpen: opts.remote ? undefined : (id) => launcher.certifiedActive(id), log }) : undefined;
+  const scheduler = library && runner ? new Scheduler({ root: opts.paths!.root, runner, scope: () => library.scope(), fixedScope: !library.cloudMode, isOpen: opts.remote ? undefined : (id) => launcher.certifiedActive(id), log }) : undefined;
   scheduler?.start();
   const synchronizer = new Synchronizer({ launch: (id) => store.getLaunch(id), log });
   const scripts = library && agentNonce && runner ? { library, nonce: agentNonce, python, runner, scheduler, spaces } : undefined;

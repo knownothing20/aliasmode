@@ -127,6 +127,9 @@ fn dashboard_memory(window: &WebviewWindow, hidden: bool) {
                     let _ = view.TrySuspend(&handler);
                 }
             }
+            // Return cold startup pages once per sustained hide, only in this shell.
+            use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         });
     });
 }

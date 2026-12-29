@@ -5,6 +5,7 @@
 mod shared;
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     io::{self, BufRead, Read, Write},
     sync::{Arc, Weak},
 };
@@ -20,6 +21,19 @@ const VERSIONS: &[&str] = &[
     "2024-11-05",
     "2024-10-07",
 ];
+
+#[derive(serde::Deserialize)]
+struct ToolName<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+}
+
+fn is_known_tool(name: &str) -> bool {
+    serde_json::from_str::<Vec<ToolName<'_>>>(TOOLS)
+        .expect("embedded tool catalog")
+        .iter()
+        .any(|tool| tool.name.as_ref() == name)
+}
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -42,15 +56,9 @@ enum Action {
 #[derive(Default)]
 struct Session {
     phase: Phase,
-    tools: Option<Value>,
 }
 
 impl Session {
-    fn tools(&mut self) -> &Value {
-        self.tools
-            .get_or_insert_with(|| serde_json::from_str(TOOLS).expect("embedded tool catalog"))
-    }
-
     fn handle(&mut self, msg: &Value) -> Action {
         let id = &msg["id"];
         let method = msg["method"].as_str();
@@ -103,7 +111,11 @@ impl Session {
             _ if self.phase == Phase::New => {
                 return Action::Reply(error(id, -32002, "Not initialized"))
             }
-            Some("tools/list") => json!({"tools": self.tools()}),
+            Some("tools/list") => {
+                let mut listing = json!({});
+                listing["tools"] = serde_json::from_str(TOOLS).expect("embedded tool catalog");
+                listing
+            }
             Some("tools/call") => {
                 if self.phase != Phase::Ready {
                     return Action::Reply(error(id, -32002, "Not initialized"));
@@ -117,7 +129,9 @@ impl Session {
             }
             _ => return Action::Reply(error(id, -32601, "Method not found")),
         };
-        Action::Reply(json!({"jsonrpc":"2.0","id":id,"result":result}))
+        let mut reply = json!({"jsonrpc":"2.0","id":id});
+        reply["result"] = result;
+        Action::Reply(reply)
     }
 }
 
@@ -127,7 +141,8 @@ pub(super) fn run() -> io::Result<i32> {
     // Only active workers hold the HTTP client and its runtime thread.
     let mut identity = None;
     let mut bridge = Weak::<shared::Bridge>::new();
-    let mut pending: Vec<(Value, std::thread::JoinHandle<()>)> = Vec::new();
+    // Finished workers release their IDs even when the next read blocks indefinitely.
+    let mut pending: Vec<(Weak<Value>, std::thread::JoinHandle<()>)> = Vec::new();
     let mut input = io::stdin().lock();
     loop {
         let mut line = Vec::new();
@@ -168,22 +183,24 @@ pub(super) fn run() -> io::Result<i32> {
             }
             Action::Call => {}
         }
-        let id = message["id"].clone();
-        if pending.len() >= MAX_CALLS || pending.iter().any(|(key, _)| *key == id) {
+        let id = &message["id"];
+        if pending.len() >= MAX_CALLS
+            || pending.iter().any(|(key, _)| {
+                key.upgrade()
+                    .is_some_and(|active_id| active_id.as_ref() == id)
+            })
+        {
             writeln!(
                 io::stdout(),
                 "{}",
-                error(&id, -32000, "Busy or duplicate request ID")
+                error(id, -32000, "Busy or duplicate request ID")
             )?;
             continue;
         }
-        let known = session
-            .tools()
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == message["params"]["name"]);
-        if !known {
+        let name = message["params"]["name"]
+            .as_str()
+            .expect("validated tool name");
+        if !is_known_tool(name) {
             let result =
                 json!({"isError":true,"content":[{"type":"text","text":"Unknown Space tool"}]});
             writeln!(
@@ -202,14 +219,15 @@ pub(super) fn run() -> io::Result<i32> {
             bridge = Arc::downgrade(&client);
             client
         };
-        let task_id = id.clone();
+        let id = Arc::new(id.clone());
+        let pending_id = Arc::downgrade(&id);
         let thread = std::thread::spawn(move || {
             let result = client.call(&message["params"]);
             drop(client);
-            let reply = json!({"jsonrpc":"2.0","id":task_id,"result":result});
+            let reply = json!({"jsonrpc":"2.0","id":id.as_ref(),"result":result});
             let _ = writeln!(io::stdout().lock(), "{reply}");
         });
-        pending.push((id, thread));
+        pending.push((pending_id, thread));
     }
 }
 
@@ -231,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn negotiates_like_the_sdk_and_does_not_load_tools_for_ping() {
+    fn negotiates_like_the_sdk_and_answers_ping() {
         for version in VERSIONS.iter().copied().chain(["future"]) {
             let mut s = Session::default();
             let hello = reply(&mut s, init(version));
@@ -249,7 +267,6 @@ mod tests {
                 reply(&mut s, json!({"jsonrpc":"2.0","id":0,"method":"ping"}))["result"],
                 json!({})
             );
-            assert!(s.tools.is_none());
         }
     }
 
@@ -259,11 +276,12 @@ mod tests {
         reply(&mut s, init(VERSIONS[0]));
         let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"progressToken":"x"}}});
         let catalog = reply(&mut s, list.clone());
-        assert!(catalog["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == "space_pool"));
+        let tools = catalog["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "space_pool"));
+        for tool in tools {
+            assert!(is_known_tool(tool["name"].as_str().unwrap()));
+        }
+        assert!(!is_known_tool("unknown_space_tool"));
         for method in [
             "notifications/initialized",
             "notifications/cancelled",

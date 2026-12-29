@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scheduler, type ScheduleRunner } from "./scheduler.ts";
@@ -10,7 +10,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 const HOUR = 3_600_000;
 
-function harness(options: { busy?: boolean } = {}) {
+function harness(options: { busy?: boolean; fixedScope?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "aliasmode-scheduler-"));
   roots.push(root);
   const clock = { now: new Date(2026, 0, 1, 8, 0, 0).getTime() };
@@ -33,10 +33,84 @@ function harness(options: { busy?: boolean } = {}) {
     status: () => state.view,
     shutdown: async () => { state.shutdowns++; release(); },
   };
-  const scheduler = new Scheduler({ root, runner, scope: () => state.scope, isOpen: async () => state.open, now: () => clock.now });
+  const scheduler = new Scheduler({ root, runner, scope: () => state.scope, fixedScope: options.fixedScope, isOpen: async () => state.open, now: () => clock.now });
   const job = { scriptId: "s1", profileIds: ["a", "b"], inputs: { k: 1 }, everyHours: 2 };
-  return { root, clock, state, scheduler, job };
+  return { root, clock, state, scheduler, runner, job };
 }
+
+const timerActive = (scheduler: Scheduler) => Boolean((scheduler as unknown as { timer?: unknown }).timer);
+
+test("dynamic scopes and unavailable schedule watchers retain polling until shutdown", async () => {
+  for (const fixedScope of [false, true]) {
+    const h = harness({ fixedScope });
+    // A file in place of the directory prevents an idle watcher from starting.
+    if (fixedScope) writeFileSync(join(h.root, "schedules"), "fixture");
+    try {
+      h.scheduler.start();
+      h.scheduler.start();
+      expect(timerActive(h.scheduler)).toBe(true);
+    } finally {
+      await h.scheduler.shutdown();
+    }
+    expect(timerActive(h.scheduler)).toBe(false);
+  }
+});
+
+test("a fixed-scope scheduler polls only while an enabled job exists", async () => {
+  const h = harness({ fixedScope: true });
+  const saved = h.scheduler.save(h.job);
+  try {
+    h.scheduler.start();
+    expect(timerActive(h.scheduler)).toBe(true);
+    h.scheduler.save({ ...h.job, enabled: false }, saved.id);
+    expect(timerActive(h.scheduler)).toBe(false);
+    h.scheduler.save(h.job, saved.id);
+    expect(timerActive(h.scheduler)).toBe(true);
+    h.scheduler.remove(saved.id);
+    expect(timerActive(h.scheduler)).toBe(false);
+  } finally {
+    await h.scheduler.shutdown();
+  }
+});
+
+test("an idle scheduler discovers another writer's atomic schedule updates", async () => {
+  const h = harness({ fixedScope: true });
+  const writer = new Scheduler({ root: h.root, runner: h.runner, scope: () => "local", now: () => h.clock.now });
+  async function expectTimer(active: boolean) {
+    const deadline = Date.now() + 2000;
+    while (timerActive(h.scheduler) !== active && Date.now() < deadline) await Bun.sleep(10);
+    expect(timerActive(h.scheduler)).toBe(active);
+  }
+  try {
+    h.scheduler.start();
+    expect(timerActive(h.scheduler)).toBe(false);
+    const saved = writer.save(h.job);
+    await expectTimer(true);
+    writer.remove(saved.id);
+    await expectTimer(false);
+  } finally {
+    await h.scheduler.shutdown();
+  }
+});
+
+test("an idle scheduler continues retrying queued run-on-open work until it runs", async () => {
+  const h = harness({ busy: true, fixedScope: true });
+  try {
+    h.scheduler.start();
+    h.scheduler.setOnOpen("p1", "s9");
+    expect(timerActive(h.scheduler)).toBe(false);
+    h.scheduler.enqueueOpen("p1");
+    await Bun.sleep(0);
+    expect(h.state.started).toHaveLength(0);
+    expect(timerActive(h.scheduler)).toBe(true);
+    h.state.busy = false;
+    await h.scheduler.tick();
+    expect(h.state.started).toHaveLength(1);
+    expect(timerActive(h.scheduler)).toBe(false);
+  } finally {
+    await h.scheduler.shutdown();
+  }
+});
 
 test("a due job runs once and records history", async () => {
   const h = harness();

@@ -207,7 +207,7 @@ function isDir(p: string): boolean {
   }
 }
 
-function startMemoryAttributionLog(coord?: RemoteCoordinator): void {
+function startMemoryAttributionLog(coord?: RemoteCoordinator): (hidden: boolean) => void {
   const report = () => {
     const memory = process.memoryUsage();
     const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
@@ -230,8 +230,18 @@ function startMemoryAttributionLog(coord?: RemoteCoordinator): void {
     );
   };
   report();
-  const timer = setInterval(report, 60_000);
-  timer.unref?.();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const setHidden = (hidden: boolean) => {
+    if (hidden) {
+      clearInterval(timer);
+      timer = undefined;
+    } else if (!timer) {
+      timer = setInterval(report, 60_000);
+      timer.unref?.();
+    }
+  };
+  setHidden(false);
+  return setHidden;
 }
 
 export interface RemoteShutdownDrainOptions {
@@ -345,6 +355,7 @@ function attachDesktopControl(
   health: DesktopHealthMetadata,
   port: number,
   credentials: DesktopCredentialBridge,
+  setLogHidden?: (hidden: boolean) => void,
 ): void {
   let input = "";
   let exiting = false;
@@ -379,7 +390,10 @@ function attachDesktopControl(
       input = input.slice(newline + 1);
       if (credentials.handleLine(line)) continue;
       const hidden = dashboardVisibility(line, health.instance);
-      if (!exiting && hidden !== undefined) tray?.setHidden(hidden);
+      if (!exiting && tray && hidden !== undefined) {
+        tray.setHidden(hidden);
+        setLogHidden?.(hidden);
+      }
       if (isDesktopShutdownCommand(line, health.instance)) shutdown();
     }
   });
@@ -2916,7 +2930,7 @@ async function main() {
       }
       console.log("startup: browser recovery checks complete");
       const cloudBrowser = makeCloudBrowser(launcher, store, cloudConnection, pendingSync);
-      startMemoryAttributionLog();
+      const setLogHidden = startMemoryAttributionLog();
       prefetchBrowserRuntimes(launcher, store);
       // New profiles keep to this computer's GPU family: read it now, off the event loop.
       void waitForHostGpu();
@@ -3023,7 +3037,7 @@ async function main() {
           launcher,
           cancelOpens: () => launcher.cancelStarts(),
           stopInbox,
-        }), desktopHealth, assignedPort, desktopCredentials!);
+        }), desktopHealth, assignedPort, desktopCredentials!, setLogHidden);
       }
       break;
     }

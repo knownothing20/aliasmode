@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { basename, join } from "node:path";
 import { ScriptError, type ScriptRun } from "./scripts.ts";
 import { maskProfiles } from "./script-secrets.ts";
 
@@ -63,6 +63,8 @@ export interface SchedulerOptions {
   runner: ScheduleRunner;
   /** The library scope; throws while no account is available. */
   scope: () => string;
+  /** A scope that never changes while the scheduler is running can watch its saved state when idle. */
+  fixedScope?: boolean;
   /** Whether the profile's browser is still open; a run on open is dropped when it is not. */
   isOpen?: (profileId: string) => Promise<boolean>;
   /** Maximum scheduled jobs or run-on-open runs launched concurrently; defaults to 4. */
@@ -136,6 +138,9 @@ export class Scheduler {
   private readonly directory: string;
   private readonly maxConcurrentJobs: number;
   private timer?: NodeJS.Timeout;
+  private watcher?: FSWatcher;
+  private started = false;
+  private hasEnabledJobs = true;
   private closed = false;
   private dispatching = false;
   private rescanRequested = false;
@@ -152,6 +157,56 @@ export class Scheduler {
   private now(): number { return (this.options.now ?? Date.now)(); }
 
   start(): void {
+    if (this.closed || this.started) return;
+    this.started = true;
+    if (this.options.fixedScope) this.watchSchedules();
+    this.syncTimer();
+  }
+
+  private watchSchedules(): void {
+    try {
+      // Watch the directory before reading: schedule writers atomically replace the JSON file.
+      mkdirSync(this.directory, { recursive: true });
+      const watcher = watch(this.directory, { persistent: false }, (_event, filename) => {
+        if (filename === basename(this.directory)) {
+          // Some platforms report directory removal or replacement as a rename.
+          watcher.close();
+        } else {
+          this.refreshTimer();
+        }
+      });
+      this.watcher = watcher;
+      watcher.on("error", () => watcher.close());
+      watcher.on("close", () => {
+        if (this.watcher !== watcher) return;
+        this.watcher = undefined;
+        this.syncTimer();
+      });
+      this.refreshTimer();
+    } catch (error) {
+      this.options.log?.(`schedule watch unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private refreshTimer(): void {
+    if (this.closed) return;
+    try {
+      this.syncTimer(this.list().jobs);
+    } catch {
+      // Keep the usual retry cadence when the schedule file cannot be read.
+      this.hasEnabledJobs = true;
+      this.syncTimer();
+    }
+  }
+
+  private syncTimer(jobs?: ScheduleJob[]): void {
+    if (!this.started || this.closed) return;
+    if (jobs) this.hasEnabledJobs = jobs.some((job) => job.enabled);
+    if (this.watcher && !this.hasEnabledJobs && this.opens.length === 0) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+      return;
+    }
     this.timer ??= setInterval(() => { void this.tick(); }, this.options.tickMs ?? 30_000);
     this.timer.unref?.();
   }
@@ -160,6 +215,8 @@ export class Scheduler {
     this.closed = true;
     clearInterval(this.timer);
     this.timer = undefined;
+    this.watcher?.close();
+    this.watcher = undefined;
     // Abort all active runs first; waiting for them to end on their own could outlast the quit deadline.
     await this.options.runner.shutdown();
     await Promise.all([...this.inflight.values()].map((entry) => entry.done));
@@ -178,6 +235,7 @@ export class Scheduler {
     const temporary = `${path}.${randomUUID()}.tmp`;
     writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
     try { renameSync(temporary, path); } finally { rmSync(temporary, { force: true }); }
+    this.syncTimer(state.jobs);
   }
 
   list(): ScheduleState {
@@ -224,6 +282,7 @@ export class Scheduler {
       if (!scriptId) return;
       this.opens = this.opens.filter((item) => item.profileId !== profileId);
       this.opens.push({ scope, profileId, scriptId, at: this.now() });
+      this.syncTimer();
       void this.tick();
     } catch (error) {
       this.options.log?.(`run on open skipped: ${error instanceof Error ? error.message : String(error)}`);
@@ -261,6 +320,7 @@ export class Scheduler {
           this.options.log?.(`schedules unreadable: ${error instanceof Error ? error.message : String(error)}`);
           break;
         }
+        if (this.watcher) this.hasEnabledJobs = state.jobs.some((job) => job.enabled);
         const now = this.now();
         const dueItems = ([
           ...this.opens.map((item) => ({ at: item.at, open: item })),
@@ -342,6 +402,7 @@ export class Scheduler {
       } while (this.rescanRequested && !this.closed);
     } finally {
       this.dispatching = false;
+      this.syncTimer();
     }
     if (launched.length) await Promise.all(launched);
   }
