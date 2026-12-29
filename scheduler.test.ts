@@ -56,6 +56,21 @@ test("dynamic scopes and unavailable schedule watchers retain polling until shut
   }
 });
 
+test("a failed live watcher immediately restores polling even without a close notification", async () => {
+  const h = harness({ fixedScope: true });
+  try {
+    h.scheduler.start();
+    expect(timerActive(h.scheduler)).toBe(false);
+    const { watcher } = h.scheduler as unknown as { watcher: import("node:fs").FSWatcher };
+    watcher.emit("error", new Error("fixture watcher failure"));
+    expect(timerActive(h.scheduler)).toBe(true);
+    h.scheduler.remove(h.scheduler.save(h.job).id);
+    expect(timerActive(h.scheduler)).toBe(true);
+  } finally {
+    await h.scheduler.shutdown();
+  }
+});
+
 test("a fixed-scope scheduler polls only while an enabled job exists", async () => {
   const h = harness({ fixedScope: true });
   const saved = h.scheduler.save(h.job);

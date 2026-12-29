@@ -167,21 +167,24 @@ export class Scheduler {
     try {
       // Watch the directory before reading: schedule writers atomically replace the JSON file.
       mkdirSync(this.directory, { recursive: true });
-      const watcher = watch(this.directory, { persistent: false }, (_event, filename) => {
-        if (filename === basename(this.directory)) {
+      const directoryName = basename(this.directory);
+      const watcher = watch(this.directory, { persistent: false }, (event, filename) => {
+        if (event === "rename" && filename === directoryName) {
           // Some platforms report directory removal or replacement as a rename.
-          watcher.close();
+          resumePolling();
         } else {
           this.refreshTimer();
         }
       });
       this.watcher = watcher;
-      watcher.on("error", () => watcher.close());
-      watcher.on("close", () => {
+      const resumePolling = () => {
         if (this.watcher !== watcher) return;
         this.watcher = undefined;
+        watcher.close();
         this.syncTimer();
-      });
+      };
+      watcher.on("error", resumePolling);
+      watcher.on("close", resumePolling);
       this.refreshTimer();
     } catch (error) {
       this.options.log?.(`schedule watch unavailable: ${error instanceof Error ? error.message : String(error)}`);
@@ -201,13 +204,16 @@ export class Scheduler {
 
   private syncTimer(jobs?: ScheduleJob[]): void {
     if (!this.started || this.closed) return;
-    if (jobs) this.hasEnabledJobs = jobs.some((job) => job.enabled);
-    if (this.watcher && !this.hasEnabledJobs && this.opens.length === 0) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-      return;
+    if (this.watcher) {
+      if (jobs) this.hasEnabledJobs = jobs.some((job) => job.enabled);
+      if (!this.hasEnabledJobs && this.opens.length === 0) {
+        clearInterval(this.timer);
+        this.timer = undefined;
+        return;
+      }
     }
-    this.timer ??= setInterval(() => { void this.tick(); }, this.options.tickMs ?? 30_000);
+    if (this.timer) return;
+    this.timer = setInterval(() => { void this.tick(); }, this.options.tickMs ?? 30_000);
     this.timer.unref?.();
   }
 
@@ -215,8 +221,9 @@ export class Scheduler {
     this.closed = true;
     clearInterval(this.timer);
     this.timer = undefined;
-    this.watcher?.close();
+    const watcher = this.watcher;
     this.watcher = undefined;
+    watcher?.close();
     // Abort all active runs first; waiting for them to end on their own could outlast the quit deadline.
     await this.options.runner.shutdown();
     await Promise.all([...this.inflight.values()].map((entry) => entry.done));
