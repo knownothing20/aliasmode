@@ -43,6 +43,8 @@ url = "2.5.7"
 zeroize = "1.8.2"
 
 [target.'cfg(windows)'.dependencies]
+hmac = "0.12.1"
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking"] }
 webview2-com = "=0.38.2"
 windows-core = "=0.61.2"
 windows = { version = "0.62.2", features = [

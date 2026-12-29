@@ -34,6 +34,7 @@ import {
 import { handleUiRequest, type UiHealthMetadata } from "./ui.ts";
 import { ScriptLibrary, ScriptSupervisor, prefetchPythonFor } from "./scripts.ts";
 import { desktopSpaces } from "./spaces.ts";
+import { sharedSpacesRequest, SHARED_SPACES_PATH } from "./shared-spaces.ts";
 import { Scheduler } from "./scheduler.ts";
 import { Synchronizer } from "./synchronizer.ts";
 import { AgentRunner, InProcessToolSession, McpHelperSession, cloudChat, ownModelChat, ownModelList, spawnMcpHelper } from "./agent-runner.ts";
@@ -420,6 +421,11 @@ export function serveDashboard(opts: DashboardServerOptions) {
         || reqUrl.pathname === "/ui/api/storage" || reqUrl.pathname.startsWith("/ui/api/storage/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
         return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });
+      }
+      if (reqUrl.pathname === SHARED_SPACES_PATH) {
+        if (!isLoopbackAddress(server.requestIP(req)?.address) || !agentHub || !agentNonce ||
+            !opts.health || !spaces) return new Response(null, { status: 403 });
+        return sharedSpacesRequest(req, agentNonce, opts.health.instance, agentHub);
       }
       if (reqUrl.pathname === AGENT_CONTROL_PATH) {
         if (!isLoopbackAddress(server.requestIP(req)?.address)) {

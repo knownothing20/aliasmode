@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+#[path = "runtime_wire.rs"]
+mod wire;
 use std::{
     fs,
     io::Write,
@@ -9,24 +10,7 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-
-pub const RUNTIME_PROTOCOL: &str = "aliasmode-runtime-v1";
-const RUNTIME_FILE: &str = "agent-runtime.json";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeDescriptor {
-    pub protocol: String,
-    pub app_version: String,
-    pub generation: String,
-    pub nonce: String,
-    pub port: u16,
-    pub desktop_pid: u32,
-    pub desktop_started_at: String,
-    pub sidecar_pid: u32,
-    pub readiness: String,
-    pub created_at: u64,
-}
+use wire::{valid_nonce, RuntimeDescriptor, RUNTIME_FILE, RUNTIME_PROTOCOL};
 
 pub struct RuntimeDescriptorState {
     path: PathBuf,
@@ -112,13 +96,6 @@ impl RuntimeDescriptorState {
         }
         Ok(())
     }
-}
-
-fn valid_nonce(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 #[tauri::command]

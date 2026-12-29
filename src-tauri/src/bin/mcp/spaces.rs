@@ -1,6 +1,7 @@
-//! A Codex connection often only discovers tools. After that one exchange,
-//! release the JS runtime until first use. Never recycle a host that may have
-//! created an owner capability, a queue entry or a task.
+//! Use the shipped SDK to negotiate versions and get the authoritative tool
+//! list. After discovery all clients share the running desktop backend.
+#[path = "shared.rs"]
+mod shared;
 use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -113,41 +114,94 @@ pub(super) fn run(mut command: Command) -> io::Result<i32> {
         return host.forward(&ready);
     }
     host.input.write_all(&ready)?;
-    let list = next()?;
-    let discovery = frame(&list);
-    if !request(&discovery, "tools/list") {
-        return host.forward(&list);
-    }
-    let tools = host.exchange(&list)?;
-    io::stdout().write_all(&tools)?;
+    // Resolve the static catalog privately. No helper should be held while an
+    // initialized client waits, pings or sends its first call without listing.
+    let list = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n";
+    let discovery = frame(list);
+    let tools = host.exchange(list)?;
     if !success(&tools, &discovery["id"]) {
-        return host.forward(&[]);
+        return Err(io::Error::other("Spaces tool catalog unavailable"));
     }
     drop(host.input);
     host.child.wait()?;
     drop(host.output);
     drop(host.child);
     let catalog = frame(&tools);
+    serve(&discovery, &catalog["result"])
+}
 
+fn serve(discovery: &Value, catalog: &Value) -> io::Result<i32> {
+    use std::sync::Arc;
+    let mut bridge = None;
+    let mut pending: Vec<(Value, std::thread::JoinHandle<()>)> = Vec::new();
+    let mut input = io::stdin().lock();
     loop {
-        let line = next()?;
+        let mut line = Vec::new();
+        (&mut input)
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut line)?;
         if line.is_empty() {
+            for (_, thread) in pending {
+                let _ = thread.join();
+            }
             return Ok(0);
         }
+        if line.len() > 1024 * 1024 {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            writeln!(
+                io::stdout(),
+                "{}",
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request too large"}})
+            )?;
+            continue;
+        }
         let message = frame(&line);
-        if let Some(reply) = idle_reply(&message, &discovery, &catalog["result"]) {
+        if let Some(reply) = idle_reply(&message, discovery, catalog) {
             writeln!(io::stdout(), "{reply}")?;
             continue;
         }
-        let mut active = Host::start(&mut command)?;
-        // Replay only initialization into the new SDK instance. Never replay
-        // a tool call or send a second handshake response back to the client.
-        let reply = active.exchange(&init)?;
-        if !success(&reply, &hello["id"]) || frame(&reply)["result"] != frame(&response)["result"] {
-            return Err(io::Error::other("Spaces changed; reconnect before use"));
+        let id = message["id"].clone();
+        if id.is_null() {
+            continue;
         }
-        active.input.write_all(&ready)?;
-        return active.forward(&line);
+        pending.retain(|(_, thread)| !thread.is_finished());
+        let error = if request(&message, "tools/list") {
+            writeln!(
+                io::stdout(),
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"result":catalog})
+            )?;
+            continue;
+        } else if !request(&message, "tools/call") {
+            json!({"code":-32601,"message":"Method not found"})
+        } else if pending.len() >= 16 || pending.iter().any(|(key, _)| *key == id) {
+            json!({"code":-32000,"message":"Busy or duplicate request ID"})
+        } else if !message["params"]["name"].is_string() {
+            json!({"code":-32602,"message":"Invalid tool name"})
+        } else {
+            if bridge.is_none() {
+                bridge = Some(Arc::new(shared::Bridge::new().map_err(io::Error::other)?));
+            }
+            let client = Arc::clone(bridge.as_ref().unwrap());
+            let known = catalog["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == message["params"]["name"]));
+            let task_id = id.clone();
+            let thread = std::thread::spawn(move || {
+                let result = client.call(&message["params"], known);
+                let reply = json!({"jsonrpc":"2.0","id":task_id,"result":result});
+                let _ = writeln!(io::stdout().lock(), "{reply}");
+            });
+            pending.push((id, thread));
+            continue;
+        };
+        writeln!(
+            io::stdout(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"error":error})
+        )?;
     }
 }
 
