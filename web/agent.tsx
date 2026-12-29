@@ -468,6 +468,7 @@ export function AgentHost({ active, cloudMode, owner, wallet, draft, onReloadWal
     </>, headSlot)}
 
     {!active && !panelOpen && <button ref={launcherRef} type="button" className="agent-launcher" data-tip={t("Agent")}
+      data-tray-draft={agent.composer || agent.attached.length || agent.anyRunning || agent.busy ? "yes" : undefined}
       aria-label={agent.anyRunning ? t("Open the agent (working)") : t("Open the agent")} onClick={() => setPanelOpen(true)}>
       <Glyph name="sparkle" /><span className="agent-launcher-label">{t("Agent")}</span>
       {agent.anyRunning && <span className="agent-launcher-dot" aria-hidden="true" />}

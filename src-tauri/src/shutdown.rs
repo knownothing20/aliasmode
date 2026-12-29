@@ -116,6 +116,10 @@ pub(crate) fn quit_after_cleanup(
     finish_after_cleanup(app, window, sidecar, CleanupAction::Exit);
 }
 
+pub(crate) fn quit_without_window(app: AppHandle, sidecar: SidecarSupervisor) {
+    run_cleanup(app, sidecar, CleanupAction::Exit);
+}
+
 fn finish_after_cleanup(
     app: AppHandle,
     window: WebviewWindow,
@@ -123,6 +127,10 @@ fn finish_after_cleanup(
     action: CleanupAction,
 ) {
     let _ = window.hide();
+    run_cleanup(app, sidecar, action);
+}
+
+fn run_cleanup(app: AppHandle, sidecar: SidecarSupervisor, action: CleanupAction) {
     tauri::async_runtime::spawn(async move {
         match graceful_sidecar_cleanup(&sidecar).await {
             Ok(()) => match action {

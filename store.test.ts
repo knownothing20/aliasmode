@@ -42,6 +42,31 @@ test("upsert + get round-trips a full profile", () => {
   store.close();
 });
 
+test("profile reads and launch cleanup preserve an imported session for restoration", () => {
+  const store = memStore();
+  try {
+    const profile: Profile = {
+      ...parseExport(SAMPLE).profiles[0]!,
+      engine: "firefox",
+      firefox: { version: 1, runtimeVersion: "159.0-beta.43", config: {} },
+    };
+    const bundle = JSON.stringify({ tabs: ["https://example.test/"], storage: { fixture: "x".repeat(128 * 1024) } });
+    store.upsertProfiles([profile], new Map([[profile.id, bundle]]));
+    const saved = store.getProfile(profile.id)!;
+    expect(saved.cookies).toEqual(profile.cookies);
+    expect(store.listProfiles()).toEqual([saved]);
+
+    store.recordLaunch({ profileId: profile.id, pid: 1, debugPort: 4321, ws: "firefox://fixture", startedAt: 1, engine: "firefox" });
+    store.clearLaunch(profile.id);
+    expect(store.getPendingSessionBundle(profile.id)).toBe(bundle);
+    store.markSessionRestored(profile.id, bundle);
+    expect(store.getPendingSessionBundle(profile.id)).toBeNull();
+    expect(store.getSessionBundle(profile.id)).toBe(bundle);
+  } finally {
+    store.close();
+  }
+});
+
 test("blockMedia persists, clears on edit, and defaults to absent", () => {
   const store = memStore();
   const p = parseExport(SAMPLE).profiles[0]!;

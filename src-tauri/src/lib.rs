@@ -852,6 +852,100 @@ mod tests {
     }
 }
 
+fn build_dashboard(
+    app: &tauri::AppHandle,
+    port: u16,
+    data_dir: PathBuf,
+    background: bool,
+) -> Result<tauri::WebviewWindow, Box<dyn Error>> {
+    let origin = format!("http://127.0.0.1:{port}");
+    let allowed_port = port;
+    let shell_handle = app.clone();
+    let navigation_shell_handle = app.clone();
+    let url = format!("{origin}/")
+        .parse()
+        .map_err(|error| boxed(format!("invalid sidecar URL: {error}")))?;
+    let readiness_data_dir = data_dir;
+    let webview_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+        .title("AliasMode")
+        .visible(!background)
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(960.0, 640.0)
+        .on_page_load(move |window, payload| {
+            if !matches!(payload.event(), PageLoadEvent::Finished) {
+                return;
+            }
+            let reveal_requested = window
+                .app_handle()
+                .state::<RevealRequested>()
+                .0
+                .load(Ordering::Acquire);
+            if background
+                && !reveal_requested
+                && (window.hide().is_err() || window.is_visible().unwrap_or(true))
+            {
+                window.app_handle().exit(1);
+                return;
+            }
+            let runtime = window
+                .app_handle()
+                .state::<runtime_descriptor::RuntimeDescriptorState>();
+            runtime.activate();
+            if configured_local_mode(&readiness_data_dir)
+                && runtime.publish("local").is_err()
+            {
+                window.app_handle().exit(1);
+            }
+        });
+    #[cfg(windows)]
+    let webview_builder = if let Some(args) = windows_acceptance_browser_args(
+        matches!(
+            std::env::var("ALIASMODE_ACCEPTANCE_WEBVIEW_DEBUG").as_deref(),
+            Ok("1")
+        ),
+        std::env::var("ALIASMODE_ACCEPTANCE_WEBVIEW_DEBUG_PORT")
+            .ok()
+            .as_deref(),
+    ) {
+        webview_builder.additional_browser_args(&args)
+    } else {
+        webview_builder
+    };
+    let window = match webview_builder
+        .on_navigation(move |url| {
+            // WKWebView asks this rule before it asks for a new window, and a refusal
+            // here ends the click. So on macOS the allowed outside links open from here.
+            if cfg!(target_os = "macos") && allowed_external_url(url.as_str()) {
+                open_external_url(&navigation_shell_handle, url.as_str());
+                return false;
+            }
+            (url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port() == Some(allowed_port))
+                || ((url.scheme() == "https" || url.scheme() == "http")
+                    && url.host_str() == Some("tauri.localhost"))
+                || (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+        })
+        .on_new_window(move |url, _| {
+            if allowed_external_url(url.as_str()) {
+                open_external_url(&shell_handle, url.as_str());
+            }
+            NewWindowResponse::Deny
+        })
+        .build()
+    {
+        Ok(window) => window,
+        Err(error) => return Err(error.into()),
+    };
+    shutdown::install_close_handler(
+        app.clone(),
+        window.clone(),
+        app.state::<sidecar::SidecarSupervisor>().inner().clone(),
+        origin,
+    );
+    Ok(window)
+}
+
 pub fn run() {
     // WebKitGTK's DMA-BUF renderer shows an empty window with several graphics drivers
     // (NVIDIA in particular). The dashboard needs no GPU path.
@@ -873,9 +967,7 @@ pub fn run() {
             app.state::<RevealRequested>()
                 .0
                 .store(true, Ordering::Release);
-            if let Some(window) = app.get_webview_window("main") {
-                tray::show_window(&window);
-            }
+            tray::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1071,87 +1163,11 @@ pub fn run() {
                     .permission("allow-tray-panel"),
             )?;
 
-            let allowed_port = port;
-            let shell_handle = handle.clone();
-            let navigation_shell_handle = handle.clone();
-            let url = format!("{origin}/")
-                .parse()
-                .map_err(|error| boxed(format!("invalid sidecar URL: {error}")))?;
-            let readiness_data_dir = data_dir.clone();
-            let webview_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("AliasMode")
-                .visible(!background)
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(960.0, 640.0)
-                .on_page_load(move |window, payload| {
-                    if !matches!(payload.event(), PageLoadEvent::Finished) {
-                        return;
-                    }
-                    let reveal_requested = window
-                        .app_handle()
-                        .state::<RevealRequested>()
-                        .0
-                        .load(Ordering::Acquire);
-                    if background
-                        && !reveal_requested
-                        && (window.hide().is_err() || window.is_visible().unwrap_or(true))
-                    {
-                        window.app_handle().exit(1);
-                        return;
-                    }
-                    let runtime = window
-                        .app_handle()
-                        .state::<runtime_descriptor::RuntimeDescriptorState>();
-                    runtime.activate();
-                    if configured_local_mode(&readiness_data_dir)
-                        && runtime.publish("local").is_err()
-                    {
-                        window.app_handle().exit(1);
-                    }
-                });
             #[cfg(windows)]
-            let webview_builder = if let Some(args) = windows_acceptance_browser_args(
-                matches!(
-                    std::env::var("ALIASMODE_ACCEPTANCE_WEBVIEW_DEBUG").as_deref(),
-                    Ok("1")
-                ),
-                std::env::var("ALIASMODE_ACCEPTANCE_WEBVIEW_DEBUG_PORT")
-                    .ok()
-                    .as_deref(),
-            ) {
-                webview_builder.additional_browser_args(&args)
-            } else {
-                webview_builder
-            };
-            let window = match webview_builder
-                .on_navigation(move |url| {
-                    // WKWebView asks this rule before it asks for a new window, and a refusal
-                    // here ends the click. So on macOS the allowed outside links open from here.
-                    if cfg!(target_os = "macos") && allowed_external_url(url.as_str()) {
-                        open_external_url(&navigation_shell_handle, url.as_str());
-                        return false;
-                    }
-                    (url.scheme() == "http"
-                        && url.host_str() == Some("127.0.0.1")
-                        && url.port() == Some(allowed_port))
-                        || ((url.scheme() == "https" || url.scheme() == "http")
-                            && url.host_str() == Some("tauri.localhost"))
-                        || (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
-                })
-                .on_new_window(move |url, _| {
-                    if allowed_external_url(url.as_str()) {
-                        open_external_url(&shell_handle, url.as_str());
-                    }
-                    NewWindowResponse::Deny
-                })
-                .build()
-            {
-                Ok(window) => window,
-                Err(error) => return Err(error.into()),
-            };
+            app.manage(tray::DashboardSleep::new(port, data_dir.clone()));
+            let window = build_dashboard(app.handle(), port, data_dir.clone(), background)?;
 
             tray::install(app.handle());
-            shutdown::install_close_handler(app.handle().clone(), window.clone(), sidecar, origin);
             if app.state::<RevealRequested>().0.load(Ordering::Acquire) {
                 tray::show_window(&window);
             } else if background {
@@ -1171,6 +1187,10 @@ pub fn run() {
     let requested_exit_code = Arc::new(AtomicI32::new(0));
     let exit_code = Arc::clone(&requested_exit_code);
     app.run_return(move |app, event| match event {
+        #[cfg(windows)]
+        tauri::RunEvent::ExitRequested { code: None, api, .. } if tray::did_release(app) => {
+            api.prevent_exit();
+        }
         tauri::RunEvent::ExitRequested {
             code: Some(code), ..
         } => exit_code.store(code, Ordering::Release),

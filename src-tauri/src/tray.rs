@@ -12,6 +12,12 @@ use tauri::{
 
 const SETTINGS_FILE: &str = "tray.json";
 
+#[cfg(windows)]
+#[path = "dashboard_sleep.rs"]
+mod dashboard_sleep;
+#[cfg(windows)]
+pub(crate) use dashboard_sleep::{did_release, release_idle_dashboard, DashboardSleep};
+
 pub struct TrayState {
     settings_path: PathBuf,
     created: AtomicBool,
@@ -73,7 +79,7 @@ fn dashboard_memory(window: &WebviewWindow, hidden: bool) {
         .fetch_add(1, Ordering::AcqRel)
         + 1;
     if let Some(sidecar) = app.try_state::<SidecarSupervisor>() {
-        sidecar.dashboard_hidden(hidden);
+        sidecar.dashboard_hidden(hidden, epoch);
     }
     let _ = window.with_webview(move |webview| unsafe {
         let controller = webview.controller();
@@ -96,6 +102,7 @@ fn dashboard_memory(window: &WebviewWindow, hidden: bool) {
     if !hidden {
         return;
     }
+    dashboard_sleep::check_restorable(window, epoch);
     // Defer suspension so quick close/reopen and background startup can settle.
     // Keep the WebView alive, including unsaved forms. The server owns schedules.
     let window = window.clone();
@@ -155,7 +162,11 @@ pub fn show_window(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
-fn show_main(app: &AppHandle) {
+pub(crate) fn show_main(app: &AppHandle) {
+    #[cfg(windows)]
+    if dashboard_sleep::wake(app) {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         show_window(&window);
     }
@@ -195,12 +206,18 @@ pub fn install(app: &AppHandle) {
     }
 }
 
-fn quit_from_tray(app: &AppHandle) {
+pub(crate) fn quit_from_tray(app: &AppHandle) {
+    #[cfg(windows)]
+    if let Some(state) = app.try_state::<DashboardSleep>() {
+        state.quitting.store(true, Ordering::Release);
+    }
     if let (Some(window), Some(sidecar)) = (
         app.get_webview_window("main"),
         app.try_state::<SidecarSupervisor>(),
     ) {
         shutdown::quit_after_cleanup(app.clone(), window, sidecar.inner().clone());
+    } else if let Some(sidecar) = app.try_state::<SidecarSupervisor>() {
+        shutdown::quit_without_window(app.clone(), sidecar.inner().clone());
     }
 }
 

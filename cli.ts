@@ -31,7 +31,7 @@ import {
   verifyPlaywrightRuntime,
 } from "./playwright-runtime.ts";
 import { serveDashboard, serveDesktopAutomationApi } from "./web.ts";
-import { TrayIdle } from "./desktop-idle.ts";
+import { reduceIdleResidency, TrayIdle } from "./desktop-idle.ts";
 import { LifecycleAdmissionController, type LifecycleAdmissionOptions } from "./lifecycle-admission.ts";
 import { HubClient } from "./hub-client.ts";
 import { RemoteCoordinator } from "./remote.ts";
@@ -359,7 +359,14 @@ function attachDesktopControl(
 ): void {
   let input = "";
   let exiting = false;
-  const tray = process.platform === "win32" ? new TrayIdle(() => runtime.idleForTray()) : undefined;
+  let hiddenEpoch: number | undefined;
+  const tray = process.platform === "win32" ? new TrayIdle(() => runtime.idleForTray(), () => {
+    if (hiddenEpoch !== undefined) {
+      process.stdout.write(JSON.stringify({ protocol: DESKTOP_PROTOCOL, event: "dashboard-idle",
+        nonce: health.instance, epoch: hiddenEpoch }) + "\n");
+    }
+    reduceIdleResidency();
+  }) : undefined;
   const shutdown = () => {
     if (exiting) return;
     exiting = true;
@@ -391,6 +398,8 @@ function attachDesktopControl(
       if (credentials.handleLine(line)) continue;
       const hidden = dashboardVisibility(line, health.instance);
       if (!exiting && tray && hidden !== undefined) {
+        const epoch = JSON.parse(line).epoch;
+        hiddenEpoch = hidden && Number.isSafeInteger(epoch) && epoch > 0 ? epoch : undefined;
         tray.setHidden(hidden);
         setLogHidden?.(hidden);
       }

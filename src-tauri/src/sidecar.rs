@@ -111,11 +111,11 @@ impl SidecarSupervisor {
     }
 
     #[cfg(windows)]
-    pub fn dashboard_hidden(&self, hidden: bool) {
+    pub fn dashboard_hidden(&self, hidden: bool, epoch: u64) {
         if !self.0.shutting_down.load(Ordering::Acquire) {
             let _ = self.write_control(&serde_json::json!({
                 "protocol": PROTOCOL, "command": "dashboard-visibility",
-                "nonce": self.0.nonce, "hidden": hidden,
+                "nonce": self.0.nonce, "hidden": hidden, "epoch": epoch,
             }));
         }
     }
@@ -548,6 +548,12 @@ pub async fn launch_and_verify(
                         let nonce = value.get("nonce").and_then(|value| value.as_str());
                         let event = value.get("event").and_then(|value| value.as_str());
                         if protocol == Some(PROTOCOL) && nonce == Some(expected_nonce.as_str()) {
+                            #[cfg(windows)]
+                            if event == Some("dashboard-idle") {
+                                if let Some(epoch) = value.get("epoch").and_then(|v| v.as_u64()) {
+                                    crate::tray::release_idle_dashboard(&app, epoch);
+                                }
+                            }
                             if event == Some("shutdown-complete") {
                                 cleanup_confirmed.store(true, Ordering::Release);
                                 status.send_replace(ChildStatus::ShutdownComplete);

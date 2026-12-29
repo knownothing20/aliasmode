@@ -30,6 +30,17 @@ import { mergeCookies } from "./parse.ts";
 import type { FingerprintPreset } from "./fingerprint-presets.ts";
 import type { SavedProxyCheck } from "./proxy-tools-types.ts";
 
+// Keep profile reads from copying full saved session bundles or queued cookies into JS.
+// Those payloads have dedicated readers.
+const PROFILE_COLUMNS = `
+  id, engine, chromium_runtime, firefox_config_json, hardware_json, identity_json,
+  acc_id, name, "group", platform, username, password, email, email_password, twofa,
+  proxy_json, proxy_error, extensions_json, tags_json, custom_no, ua, timezone,
+  timezone_manual, locale_manual, block_media, notes, display_scale, locale,
+  screen_width, screen_height, fingerprint_seed, platform_os,
+  fp_observed_json, fp_expected_json, fp_verdict_json, cookies_json, seeded
+`;
+
 export class ProfileStore {
   private db: Database;
   /** Called after each profile save, so the app can start the downloads that profile needs. */
@@ -322,7 +333,7 @@ export class ProfileStore {
   private completeClosedFingerprints(profileId?: string): void {
     this.transaction(() => {
       const rows = this.db.query<any, [string | null]>(
-        `SELECT * FROM profiles WHERE (?1 IS NULL OR id = ?1)
+        `SELECT ${PROFILE_COLUMNS} FROM profiles WHERE (?1 IS NULL OR id = ?1)
          AND id NOT IN (SELECT profile_id FROM launches)
          AND (locale = '' OR engine = 'firefox')`,
       ).all(profileId ?? null);
@@ -593,13 +604,13 @@ export class ProfileStore {
 
   getProfile(id: string): Profile | null {
     const row = this.db
-      .query<any, [string]>(`SELECT * FROM profiles WHERE id = ? AND trashed_at = 0`)
+      .query<any, [string]>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE id = ? AND trashed_at = 0`)
       .get(id);
     return row ? rowToProfile(row) : null;
   }
 
   listProfiles(): Profile[] {
-    return this.db.query<any, []>(`SELECT * FROM profiles WHERE trashed_at = 0 ORDER BY id`).all().map(rowToProfile);
+    return this.db.query<any, []>(`SELECT ${PROFILE_COLUMNS} FROM profiles WHERE trashed_at = 0 ORDER BY id`).all().map(rowToProfile);
   }
 
   /** What a Cloud roster row shows from the local copy, read in one query without parsing whole profiles. */

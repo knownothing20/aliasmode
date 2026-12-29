@@ -35,6 +35,18 @@ fn is_known_tool(name: &str) -> bool {
         .any(|tool| tool.name.as_ref() == name)
 }
 
+fn write_tool_list(mut output: impl Write, id: &Value) -> io::Result<()> {
+    write!(
+        output,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":"
+    )?;
+    // The embedded catalog is JSON. Its physical line breaks are whitespace outside strings.
+    for line in TOOLS.split(['\r', '\n']) {
+        output.write_all(line.as_bytes())?;
+    }
+    writeln!(output, "}}}}")
+}
+
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
@@ -49,6 +61,7 @@ enum Phase {
 
 enum Action {
     Reply(Value),
+    ListTools,
     Ignore,
     Call,
 }
@@ -111,11 +124,7 @@ impl Session {
             _ if self.phase == Phase::New => {
                 return Action::Reply(error(id, -32002, "Not initialized"))
             }
-            Some("tools/list") => {
-                let mut listing = json!({});
-                listing["tools"] = serde_json::from_str(TOOLS).expect("embedded tool catalog");
-                listing
-            }
+            Some("tools/list") => return Action::ListTools,
             Some("tools/call") => {
                 if self.phase != Phase::Ready {
                     return Action::Reply(error(id, -32002, "Not initialized"));
@@ -181,6 +190,10 @@ pub(super) fn run() -> io::Result<i32> {
                 writeln!(io::stdout(), "{reply}")?;
                 continue;
             }
+            Action::ListTools => {
+                write_tool_list(io::stdout().lock(), &message["id"])?;
+                continue;
+            }
             Action::Call => {}
         }
         let id = &message["id"];
@@ -242,10 +255,30 @@ mod tests {
     }
 
     fn reply(session: &mut Session, msg: Value) -> Value {
-        let Action::Reply(v) = session.handle(&msg) else {
-            panic!("expected response")
-        };
-        v
+        match session.handle(&msg) {
+            Action::Reply(reply) => reply,
+            Action::ListTools => {
+                let mut frame = Vec::new();
+                write_tool_list(&mut frame, &msg["id"]).unwrap();
+                serde_json::from_slice(&frame).unwrap()
+            }
+            _ => panic!("expected response"),
+        }
+    }
+
+    #[test]
+    fn tool_list_is_one_ndjson_frame_with_the_original_catalog() {
+        let id = json!("quoted \"id\"\nnext line");
+        let mut frame = Vec::new();
+        write_tool_list(&mut frame, &id).unwrap();
+        assert_eq!(frame.pop(), Some(b'\n'));
+        assert!(!frame.contains(&b'\n') && !frame.contains(&b'\r'));
+        let reply: Value = serde_json::from_slice(&frame).unwrap();
+        let tools: Value = serde_json::from_str(TOOLS).unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}})
+        );
     }
 
     #[test]

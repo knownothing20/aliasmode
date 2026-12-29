@@ -10,9 +10,15 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+#[cfg(windows)]
+use windows::Win32::System::Console::{
+    STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
 
 /// First argument that makes the sidecar program run the MCP helper. Keep in step with sidecar-entry.ts.
 const MCP_MODE: &str = "__mcp";
+#[cfg(windows)]
+const STANDARD_STREAMS: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 
 fn sidecar_command(launcher: &Path, args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let sidecar = launcher.parent()?.join(if cfg!(windows) {
@@ -64,10 +70,7 @@ fn run(mut command: Command) -> std::io::Error {
     use windows::Win32::{
         Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT},
         System::{
-            Console::{
-                GetConsoleWindow, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-                STD_OUTPUT_HANDLE,
-            },
+            Console::{GetConsoleWindow, GetStdHandle},
             Threading::CREATE_NO_WINDOW,
         },
     };
@@ -76,7 +79,7 @@ fn run(mut command: Command) -> std::io::Error {
     // process must not reach it as extra inherited handles: the helper clears inheritance on its
     // stdio only, so a program that it starts, such as AliasMode, would keep the client's pipes
     // open and the client would never see the end of the output.
-    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+    for id in STANDARD_STREAMS {
         if let Ok(handle) = unsafe { GetStdHandle(id) } {
             if !handle.is_invalid() {
                 let _ =
@@ -84,15 +87,19 @@ fn run(mut command: Command) -> std::io::Error {
             }
         }
     }
-    // A client that starts this helper without a console must not get a console window for it.
-    if unsafe { GetConsoleWindow() }.is_invalid() {
-        command.creation_flags(CREATE_NO_WINDOW.0);
-    }
     if command.get_args().eq([MCP_MODE, "spaces"]) {
+        drop(command);
+        if let Err(error) = detach_private_console() {
+            return error;
+        }
         return match spaces::run() {
             Ok(code) => std::process::exit(code),
             Err(error) => error,
         };
+    }
+    // A client that starts this helper without a console must not get a console window for it.
+    if unsafe { GetConsoleWindow() }.is_invalid() {
+        command.creation_flags(CREATE_NO_WINDOW.0);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -103,6 +110,89 @@ fn run(mut command: Command) -> std::io::Error {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(error) => error,
     }
+}
+
+#[cfg(windows)]
+fn detach_private_console() -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle, IntoRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
+        System::{
+            Console::{
+                FreeConsole, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, SetStdHandle,
+            },
+            Pipes::{GetNamedPipeInfo, NAMED_PIPE_MODE},
+        },
+        UI::WindowsAndMessaging::{GetClassNameW, IsWindowVisible},
+    };
+
+    let window = unsafe { GetConsoleWindow() };
+    if window.is_invalid() || unsafe { IsWindowVisible(window) }.as_bool() {
+        return Ok(());
+    }
+    // Pseudoconsole windows can be invisible while serving an interactive terminal.
+    let mut class_name = [0; 32];
+    let class_len = unsafe { GetClassNameW(window, &mut class_name) };
+    if class_len <= 0
+        || !class_name[..class_len as usize]
+            .iter()
+            .copied()
+            .eq("ConsoleWindowClass".encode_utf16())
+    {
+        return Ok(());
+    }
+
+    let mut pipes = Vec::with_capacity(STANDARD_STREAMS.len());
+    for id in STANDARD_STREAMS {
+        let Ok(handle) = (unsafe { GetStdHandle(id) }) else {
+            return Ok(());
+        };
+        let mut mode = NAMED_PIPE_MODE::default();
+        if handle.is_invalid()
+            || unsafe { GetNamedPipeInfo(handle, Some(&mut mode), None, None, None) }.is_err()
+        {
+            return Ok(());
+        }
+        // Keep a non-inheritable copy before detaching, independently of the standard table.
+        let borrowed = unsafe { BorrowedHandle::borrow_raw(handle.0) };
+        let Ok(backup) = borrowed.try_clone_to_owned() else {
+            return Ok(());
+        };
+        pipes.push((id, handle, backup));
+    }
+
+    let mut attached = [0];
+    if unsafe { GetConsoleProcessList(&mut attached) } != 1
+        || attached[0] != std::process::id()
+        || unsafe { IsWindowVisible(window) }.as_bool()
+    {
+        return Ok(());
+    }
+    let _ = unsafe { FreeConsole() };
+
+    // Restore the same streams even if detaching changed the standard handle table.
+    let mut restored = Ok(());
+    for (id, original, backup) in pipes {
+        let original_is_open = unsafe { GetFileType(original) } == FILE_TYPE_PIPE;
+        if original_is_open && unsafe { GetStdHandle(id) }.is_ok_and(|handle| handle == original) {
+            continue;
+        }
+        let handle = if original_is_open {
+            original
+        } else {
+            HANDLE(backup.as_raw_handle())
+        };
+        match unsafe { SetStdHandle(id, handle) } {
+            Ok(()) if !original_is_open => {
+                // The process now owns the handle stored in its standard table.
+                let _ = backup.into_raw_handle();
+            }
+            Ok(()) => {}
+            Err(error) => restored = Err(std::io::Error::other(error.to_string())),
+        }
+    }
+    restored
 }
 
 #[cfg(windows)]

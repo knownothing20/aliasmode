@@ -1800,6 +1800,7 @@ function App() {
   const [syncOpen, setSyncOpen] = useState(false);
   const syncing = !!sync;
   const [dashboardVisible, setDashboardVisible] = useState(() => !document.hidden);
+  const editingTrayDraft = useRef(false);
   useEffect(() => {
     const update = () => setDashboardVisible(!document.hidden);
     document.addEventListener("visibilitychange", update);
@@ -4757,6 +4758,21 @@ function App() {
     <ProxyStoreContext.Provider value={storeSells ? openStore : null}>
     <div
       className="app"
+      data-tray-restorable={appMode?.mode === "local" && loaded && view === "profiles" &&
+        !restartRequired && !modeBusy && !desktopUpdateInstalling && !desktopUpdateChecking &&
+        !openingBatch && !Object.keys(busy).length && !runningCount && !syncing &&
+        !runtimeDownloads.length && !selected.size && !q && group === "all" && !profilePage &&
+        !showCreate && !editId && !showBulk && !showUpdate && !aiProfiles.length &&
+        !scriptRunOpen && !agentDraft.text && !editingTrayDraft.current && !supportSource &&
+        !deleting && !exportProgress && !dragging && !bulkBusy && !updateBusy &&
+        !actionErr && !connErr ? "yes" : undefined}
+      onInputCapture={(e) => {
+        // A draft may live in an editor that is later hidden. Prefer suspension
+        // until the next launch whenever a form has been edited in this session.
+        if (e.target instanceof HTMLInputElement && e.target.type === "checkbox") return;
+        editingTrayDraft.current = true;
+        e.currentTarget.removeAttribute("data-tray-restorable");
+      }}
       onDragOver={(e) => { e.preventDefault(); if (isCloudMode) return; if (!dragging) setDragging(true); }}
       onDragLeave={(e) => { e.preventDefault(); if (isCloudMode) return; if (e.currentTarget === e.target) setDragging(false); }}
       onDrop={(e) => {
