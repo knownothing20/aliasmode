@@ -1,0 +1,71 @@
+name: Windows single window
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'knownothing20/aliasmode' && github.ref == 'refs/heads/dev'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.89.0
+      ALIASMODE_FIREFOX_ARCHIVE_SHA256: 1d8716f122d075209dc2b681885e8570fab980bf673f5b6a8dbce9bf3a6cc23f
+      ALIASMODE_FIREFOX_EXECUTABLE_SHA256: b6fd16ae4f34bc8941a4237fd728b973d0b304a405bf7db0305fbbb433a4a5db
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Windows build tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust setup failed' }
+          $zip = Join-Path $env:RUNNER_TEMP bun.zip
+          Invoke-WebRequest https://github.com/oven-sh/bun/releases/download/bun-v1.2.21/bun-windows-x64-baseline.zip -OutFile $zip -MaximumRetryCount 2
+          if ((Get-FileHash $zip).Hash -ne '23f2df1f40d963e5b6104e1a565df992aab8968da5004f460617073843b8b8be') { throw 'Bun digest mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/bun"
+          $bun = @(Get-ChildItem "$env:RUNNER_TEMP/bun" -Filter bun.exe -File -Recurse)
+          if ($bun.Count -ne 1) { throw 'Invalid Bun archive' }
+          $bun[0].DirectoryName | Add-Content $env:GITHUB_PATH
+      - run: bun install --frozen-lockfile
+      - name: Check single-window behavior
+        run: bun test web/workbench.test.ts web/profile-usage.test.tsx
+      - name: Prepare verified runtime resources and compile the sidecar
+        shell: pwsh
+        run: |
+          $name = 'aliasmode-159.0-beta.43-win.x86_64.zip'
+          $env:ALIASMODE_FIREFOX_ARCHIVE = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest "https://github.com/aliasmode/aliasmode-firefox/releases/download/aliasmode-runtime-159.0-beta.43-r2/$name" -OutFile $env:ALIASMODE_FIREFOX_ARCHIVE -MaximumRetryCount 2
+          bun run desktop:prepare
+      - name: Build the desktop, workbench and native MCP launcher
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml --release --bins --features tauri/custom-protocol
+      - name: Package only the runtime files
+        shell: pwsh
+        run: |
+          $archive = "AliasMode-Single-Window-win64-$env:GITHUB_SHA.zip"
+          $files = @('aliasmode.exe','aliasmode-mcp.exe','aliasmode-sidecar.exe','aliasmode-workbench.exe','firefox','playwright')
+          if (Test-Path src-tauri/target/release/WebView2Loader.dll) { $files += 'WebView2Loader.dll' }
+          tar.exe -a -cf $archive -C src-tauri/target/release @files
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          $digest = (Get-FileHash $archive).Hash.ToLowerInvariant()
+          "$digest  $archive" | Set-Content "$archive.sha256" -Encoding ascii
+          "SHA256: $digest" | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Verify the extracted build outside the checkout
+        run: python -I scripts/verify-single-window.py "AliasMode-Single-Window-win64-$env:GITHUB_SHA.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: single-window-win64-${{ github.sha }}
+          path: |
+            AliasMode-Single-Window-win64-${{ github.sha }}.zip
+            AliasMode-Single-Window-win64-${{ github.sha }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
