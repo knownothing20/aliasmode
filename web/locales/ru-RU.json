@@ -1,4 +1,8 @@
 {
+  "Single window · 82": "Одно окно · 82",
+  "Single-window edition with selected beta.82 changes. Check upstream releases here. Install only a compatible single-window build.": "В однооконную версию включены некоторые изменения из beta.82. Здесь можно проверить наличие новых официальных версий. Устанавливайте только совместимые однооконные сборки.",
+  "Upstream release {version}": "Официальная версия {version}",
+  "No newer upstream release found.": "Более новых официальных версий нет.",
   "Disk usage": "На диске",
   "All profiles on disk": "Все профили",
   "Browser cache": "Кэш браузера",

@@ -1,4 +1,8 @@
 {
+  "Single window · 82": "單視窗 · 82",
+  "Single-window edition with selected beta.82 changes. Check upstream releases here. Install only a compatible single-window build.": "單視窗版已整合部分 beta.82 功能。您可以在這裡查看官方更新。升級時請安裝相容的單視窗版本。",
+  "Upstream release {version}": "官方版本 {version}",
+  "No newer upstream release found.": "目前沒有更新的官方版本。",
   "Disk usage": "佔用空間",
   "All profiles on disk": "環境合計",
   "Browser cache": "瀏覽器快取",
