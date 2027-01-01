@@ -5081,7 +5081,7 @@ function App() {
         </>}
         <div className="headactions">
           {view === "profiles" && <>
-          {localDesktop && !appMode?.legacyRemote && <PoolButton zh={language.startsWith("zh")} />}
+          {localDesktop && !appMode?.legacyRemote && <PoolButton />}
           {localDesktop && (
             <div className="segmented window-mode" role="group" aria-label={t("Window mode")}>
               {[true, false].map((grouped) => (
