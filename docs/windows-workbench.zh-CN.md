@@ -74,6 +74,14 @@
 
 本机单窗口版只更新 `aliasmode-workbench.exe`，SHA-256 为 `20D06DD22B96DCFF26D22338AE4345FF6F17EE73CEF6756B28BFFDA42FC130D3`。旧文件保留为 `dist/aliasmode-workbench-84e2b22-backup.exe`，SHA-256 为 `C7504C88443A306AEBC944781547B58D4677026E90D594568CFBAAD7EB830CD9`。先保存工作、关闭环境并从托盘退出单窗口版，再重新启动。回退时在完全退出后保留新版文件并恢复备份。
 
+### GitHub Actions 构建
+
+本 Fork 的 `main` 收到推送后会运行 [Windows single window](https://github.com/knownothing20/aliasmode/actions/workflows/single-window.yml)。也可以在该页面选择 `Run workflow`，指定 `main`。构建使用干净的 Windows x64 环境和锁定的依赖，无需上传本机的 `target`、`dist` 或用户数据。
+
+在对应提交的成功运行中下载 `single-window-win64-<提交哈希>`，保留期为 7 天。解开外层附件后，对内部 ZIP 执行 `Get-FileHash -Algorithm SHA256 -LiteralPath <ZIP路径>`，与运行摘要及同名 `.sha256` 文件比对。通过后解压到独立目录，保留所有配套文件。构建流程不会自动发布 Release 或更新本机。
+
+云端从 ZIP 解压后验证后台启动、工作台启停和 MCP 工具列表。此检查不覆盖真实浏览器账号、交互操作或本机升级。程序仍使用同一应用数据目录，请勿与现有安装版同时操作真实数据。
+
 ### 常规构建
 
 工作台通过桌面主程序传入的私有标准输入流接收打开、取消和重组请求。管理器退出时关闭流，工作台会尝试还原窗口。单独编译仅供手动组合或开发测试。使用 Windows 自带的 .NET Framework 64 位编译器和 PowerShell 7，在项目根目录运行

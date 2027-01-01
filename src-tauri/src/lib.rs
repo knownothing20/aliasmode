@@ -891,9 +891,7 @@ fn build_dashboard(
                 .app_handle()
                 .state::<runtime_descriptor::RuntimeDescriptorState>();
             runtime.activate();
-            if configured_local_mode(&readiness_data_dir)
-                && runtime.publish("local").is_err()
-            {
+            if configured_local_mode(&readiness_data_dir) && runtime.publish("local").is_err() {
                 window.app_handle().exit(1);
             }
         });
@@ -1188,7 +1186,9 @@ pub fn run() {
     let exit_code = Arc::clone(&requested_exit_code);
     app.run_return(move |app, event| match event {
         #[cfg(windows)]
-        tauri::RunEvent::ExitRequested { code: None, api, .. } if tray::did_release(app) => {
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } if tray::did_release(app) => {
             api.prevent_exit();
         }
         tauri::RunEvent::ExitRequested {

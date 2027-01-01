@@ -2,7 +2,7 @@ name: Windows single window
 
 on:
   push:
-    branches: [dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   windows:
-    if: github.repository == 'knownothing20/aliasmode' && github.ref == 'refs/heads/dev'
+    if: github.repository == 'knownothing20/aliasmode' && github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 45
     env:
